@@ -1,0 +1,305 @@
+package com.jetbrains.kmpapp.data
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+
+@Serializable
+data class DeviceInfo(
+    val scheme: String = "",
+    val version: Int = 1,
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val host: String = "",
+    val port: Int = 5000,
+    val discoveryPort: Int = 0,
+    val http: NetworkEndpointInfo? = null,
+    val https: NetworkEndpointInfo? = null,
+    val preferredAppBaseUrl: String = "",
+    val tempShareBaseUrl: String = "",
+    val serverFingerprint: String = "",
+    val certificateFingerprint: String = "",
+)
+
+@Serializable
+data class PairingPayload(
+    val scheme: String = "",
+    val version: Int = 1,
+    val serverId: String = "",
+    val serverName: String = "",
+    val host: String = "",
+    val port: Int = 5000,
+    val fingerprint: String = "",
+    val http: NetworkEndpointInfo? = null,
+    val https: NetworkEndpointInfo? = null,
+    val preferredAppBaseUrl: String = "",
+    val tempShareBaseUrl: String = "",
+    val certificateFingerprint: String = "",
+    val pairCode: String = "",
+    val expiresAt: Long = 0,
+)
+
+@Serializable
+data class NetworkEndpointInfo(
+    val enabled: Boolean = false,
+    val host: String = "",
+    val port: Int = 0,
+    val mode: String = "",
+    val baseUrl: String = "",
+    val certificateFingerprint: String = "",
+)
+
+@Serializable
+data class PairedServer(
+    val serverId: String,
+    val serverName: String,
+    val host: String,
+    val port: Int,
+    val fingerprint: String = "",
+    val baseUrl: String = "",
+    val certificateFingerprint: String = "",
+    val token: String,
+    val permission: String = "readonly",
+)
+
+@Serializable
+data class FileItem(
+    val rootId: String = "",
+    val name: String = "",
+    val path: String = "/",
+    val type: String = "file",
+    val size: Long = 0,
+    val modifiedTime: Long = 0,
+    val etag: String = "",
+) {
+    val isFolder: Boolean
+        get() = type == "folder"
+}
+
+fun FileItem.fileKey(): String = listOf(rootId, path, name, type).joinToString("|")
+
+enum class FileSortKey(val apiValue: String) {
+    Name("name"),
+    Modified("modified"),
+    Size("size"),
+    Type("type"),
+}
+
+enum class SortDirection(val apiValue: String) {
+    Asc("asc"),
+    Desc("desc"),
+}
+
+@Serializable
+data class PairRequestBody(
+    val pairCode: String,
+    val clientId: String,
+    val clientName: String,
+)
+
+@Serializable
+data class PairRequestResponse(
+    val requestId: String = "",
+    val status: String = "",
+    val expiresAt: String = "",
+)
+
+@Serializable
+data class PairStatusResponse(
+    val requestId: String = "",
+    val status: String = "",
+    val permission: String = "readonly",
+    val expiresAt: String = "",
+    val token: String? = null,
+    val server: ApprovedServerInfo? = null,
+)
+
+@Serializable
+data class ApprovedServerInfo(
+    val serverId: String = "",
+    val serverName: String = "",
+    val host: String = "",
+    val port: Int = 5000,
+    val fingerprint: String = "",
+    val http: NetworkEndpointInfo? = null,
+    val https: NetworkEndpointInfo? = null,
+    val preferredAppBaseUrl: String = "",
+    val certificateFingerprint: String = "",
+)
+
+@Serializable
+data class StoredServers(
+    val servers: List<PairedServer> = emptyList(),
+)
+
+data class Breadcrumb(
+    val label: String,
+    val rootId: String?,
+    val path: String,
+)
+
+enum class PreviewKind {
+    Image,
+    Text,
+    Pdf,
+    Video,
+    Audio,
+    Office,
+}
+
+enum class ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+data class PreviewContent(
+    val fileName: String,
+    val kind: PreviewKind,
+    val rootId: String = "",
+    val path: String = "",
+    val size: Long = 0,
+    val text: String = "",
+    val imageBase64: String = "",
+    val streamUrl: String = "",
+    val bearerToken: String = "",
+)
+
+data class DownloadedFile(
+    val fileName: String,
+    val localPath: String,
+    val size: Long,
+    val contentUri: String? = null,
+)
+
+@Serializable
+data class FileSelection(
+    val rootId: String = "",
+    val path: String = "",
+)
+
+@Serializable
+data class BatchFileRequest(
+    val items: List<FileSelection> = emptyList(),
+)
+
+enum class DownloadTaskStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+enum class DownloadTaskKind {
+    Files,
+    Zip,
+}
+
+data class DownloadTask(
+    val id: String,
+    val serverId: String,
+    val title: String,
+    val items: List<FileItem>,
+    val kind: DownloadTaskKind,
+    val status: DownloadTaskStatus = DownloadTaskStatus.Queued,
+    val completedItems: Int = 0,
+    val totalItems: Int = items.size.coerceAtLeast(1),
+    val attempts: Int = 0,
+    val message: String = "",
+    val localPath: String? = null,
+    val contentUri: String? = null,
+) {
+    val progress: Float
+        get() = if (totalItems <= 0) 0f else completedItems.toFloat() / totalItems.toFloat()
+
+    val canRetry: Boolean
+        get() = status == DownloadTaskStatus.Failed
+}
+
+data class DownloadHistoryItem(
+    val id: String,
+    val title: String,
+    val summary: String,
+    val localPath: String? = null,
+    val contentUri: String? = null,
+    val size: Long = 0,
+)
+
+@Serializable
+data class ServerEvent(
+    val id: Long = 0,
+    val type: String = "",
+    val createdAt: String = "",
+    val data: Map<String, JsonElement> = emptyMap(),
+)
+
+@Serializable
+data class TextPreviewResponse(
+    val name: String = "",
+    val size: Long = 0,
+    val encoding: String = "",
+    val text: String = "",
+    val truncated: Boolean = false,
+)
+
+data class LanClientUiState(
+    val clientId: String = "",
+    val clientName: String = "",
+    val manualHost: String = "",
+    val manualPort: String = "",
+    val pairCode: String = "",
+    val discoveredDevice: DeviceInfo? = null,
+    val servers: List<PairedServer> = emptyList(),
+    val selectedServerId: String? = null,
+    val files: List<FileItem> = emptyList(),
+    val breadcrumbs: List<Breadcrumb> = listOf(Breadcrumb("共享目录", null, "/")),
+    val pendingBaseUrl: String? = null,
+    val pendingRequestId: String? = null,
+    val pendingStatus: String? = null,
+    val isLoading: Boolean = false,
+    val isSyncing: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.System,
+    val sortKey: FileSortKey = FileSortKey.Name,
+    val sortDirection: SortDirection = SortDirection.Asc,
+    val message: String = "",
+    val error: String? = null,
+    val preview: PreviewContent? = null,
+    val previewableFileKeys: Set<String> = emptySet(),
+    val thumbnailPreviews: Map<String, PreviewContent> = emptyMap(),
+    val selectedFileKeys: Set<String> = emptySet(),
+    val downloadQueue: List<DownloadTask> = emptyList(),
+    val downloadHistory: List<DownloadHistoryItem> = emptyList(),
+    val lastDownloadedPath: String? = null,
+    val lastDownloadedUri: String? = null,
+) {
+    val selectedServer: PairedServer?
+        get() = servers.firstOrNull { it.serverId == selectedServerId }
+
+    val canBrowse: Boolean
+        get() = selectedServer != null
+
+    val selectedItems: List<FileItem>
+        get() = files.filter { selectedFileKeys.contains(it.fileKey()) }
+
+    val selectedFiles: List<FileItem>
+        get() = selectedItems.filterNot { it.isFolder }
+
+    val selectedFolders: List<FileItem>
+        get() = selectedItems.filter { it.isFolder }
+
+    val activeDownloadCount: Int
+        get() = downloadQueue.count { it.status == DownloadTaskStatus.Queued || it.status == DownloadTaskStatus.Running }
+
+    val sortKeyLabel: String
+        get() = when (sortKey) {
+            FileSortKey.Name -> "文件名"
+            FileSortKey.Modified -> "时间"
+            FileSortKey.Size -> "大小"
+            FileSortKey.Type -> "类型"
+        }
+
+    val sortDirectionLabel: String
+        get() = when (sortDirection) {
+            SortDirection.Asc -> "升序"
+            SortDirection.Desc -> "降序"
+        }
+}
