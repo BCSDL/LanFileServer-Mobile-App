@@ -2,18 +2,32 @@ package com.jetbrains.kmpapp.screens
 
 import android.Manifest
 import android.app.DownloadManager
-import android.app.NotificationChannel
-import android.app.NotificationManager
+import androidx.compose.foundation.lazy.items
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.jetbrains.kmpapp.LanFileServerApp
+import com.jetbrains.kmpapp.MainActivity
+import com.jetbrains.kmpapp.downloads.DownloadQueue
+import com.jetbrains.kmpapp.downloads.QueueAction
+import com.jetbrains.kmpapp.downloads.QueueDirection
+import com.jetbrains.kmpapp.downloads.QueueStatus
+import com.jetbrains.kmpapp.downloads.matches
+import com.jetbrains.kmpapp.downloads.Stage
+import com.jetbrains.kmpapp.downloads.Transfer
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
-import android.provider.DocumentsContract
 import android.widget.Toast
-import android.widget.MediaController
-import android.widget.VideoView
+import androidx.compose.runtime.DisposableEffect
+import androidx.media3.common.MediaItem
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.PlayerView
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import com.jetbrains.kmpapp.data.secureLanClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -24,6 +38,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,7 +65,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -59,13 +73,17 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -88,6 +106,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -112,10 +131,6 @@ import com.jetbrains.kmpapp.data.PreviewContent
 import com.jetbrains.kmpapp.data.PreviewKind
 import com.jetbrains.kmpapp.data.SortDirection
 import com.jetbrains.kmpapp.data.DownloadedFile
-import com.jetbrains.kmpapp.data.DownloadHistoryItem
-import com.jetbrains.kmpapp.data.DownloadTask
-import com.jetbrains.kmpapp.data.DownloadTaskKind
-import com.jetbrains.kmpapp.data.DownloadTaskStatus
 import com.jetbrains.kmpapp.data.ThemeMode
 import com.jetbrains.kmpapp.data.fileKey
 import com.google.zxing.BarcodeFormat
@@ -128,9 +143,9 @@ import org.koin.compose.viewmodel.koinViewModel
 import java.io.File
 import java.net.URLConnection
 import android.util.Base64
-import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -141,55 +156,90 @@ fun LanFileClientScreen() {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val listState = rememberLazyListState()
+    val uiScope = rememberCoroutineScope()
     var showScanner by remember { mutableStateOf(false) }
-    var pendingSaveAsItem by remember { mutableStateOf<FileItem?>(null) }
-    var notifiedDownloadIds by remember { mutableStateOf(emptySet<String>()) }
-    val saveAsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
-        val item = pendingSaveAsItem
-        pendingSaveAsItem = null
-        if (uri == null || item == null) {
-            return@rememberLauncherForActivityResult
-        }
-
-        viewModel.saveFileAs(item) { fileName, bytes ->
-            withContext(Dispatchers.IO) {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    ?: error("无法写入选择的位置")
-                DownloadedFile(
-                    fileName = fileName,
-                    localPath = uri.toString(),
-                    size = bytes.size.toLong(),
-                    contentUri = uri.toString(),
-                )
-            }
+    var pickupLink by remember { mutableStateOf<Uri?>(null) }
+    val queue = (context.applicationContext as LanFileServerApp).downloads
+    val transfers by queue.tasks.collectAsStateWithLifecycle()
+    val queueError by queue.error.collectAsStateWithLifecycle()
+    LaunchedEffect(queueError) { queueError?.let(viewModel::reportError) }
+    val activity = context as? MainActivity
+    var showDownloads by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(activity?.openDownloads) {
+        if (activity?.openDownloads == true) {
+            showDownloads = true
+            activity.openDownloads = false
         }
     }
-    val saveZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri == null) {
-            return@rememberLauncherForActivityResult
-        }
-        viewModel.saveSelectedZipAs { fileName, bytes ->
-            withContext(Dispatchers.IO) {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    ?: error("无法写入选择的位置")
-                DownloadedFile(
-                    fileName = fileName,
-                    localPath = uri.toString(),
-                    size = bytes.size.toLong(),
-                    contentUri = uri.toString(),
-                )
-            }
+    val picker = androidx.lifecycle.viewmodel.compose.viewModel<DownloadPicker>()
+    var pendingDeleteItems by remember { mutableStateOf<List<FileItem>>(emptyList()) }
+    var pendingRenameItem by remember { mutableStateOf<FileItem?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) Toast.makeText(context, "可在传输队列中查看进度", Toast.LENGTH_SHORT).show()
+    }
+    var asked by rememberSaveable { mutableStateOf(false) }
+    fun requestNotifications() {
+        if (!asked && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            asked = true
+            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    val saveFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
-        if (treeUri == null) {
-            return@rememberLauncherForActivityResult
+    val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val target = picker.uploadTarget
+        picker.uploadTarget = null
+        if (target != null && uris.isNotEmpty()) {
+            queue.enqueueUploads(target.first, target.second, target.third, uris)
+            requestNotifications()
         }
-        viewModel.saveSelectedFilesAs { item, bytes ->
-            withContext(Dispatchers.IO) {
-                saveDocumentToTree(context, treeUri, item.name, bytes)
+    }
+    val folderUpload = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        val target = picker.uploadTarget
+        picker.uploadTarget = null
+        if (target != null && tree != null) {
+            queue.enqueueFolder(target.first, target.second, target.third, tree)
+            requestNotifications()
+        }
+    }
+    fun submit(task: Transfer, uri: Uri? = null) {
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, flags) }
+        }
+        queue.enqueue(task.serverId, task.items, task.zip, uri?.toString(), task.tree)
+        if (task.serverId == state.selectedServerId) viewModel.clearSelection()
+        requestNotifications()
+    }
+    val storage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) picker.pending?.let { submit(it) } else viewModel.reportError("未获得下载目录写入权限，请使用另存为")
+        picker.pending = null
+    }
+    fun picked(uri: Uri?) {
+        if (uri != null) picker.pending?.let { submit(it, uri) }
+        picker.pending = null
+    }
+    val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*"), ::picked)
+    val saveZip = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip"), ::picked)
+    val saveFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), ::picked)
+    fun download(items: List<FileItem>, zip: Boolean = false, saveAs: Boolean = false, tree: Boolean = false) {
+        val serverId = state.selectedServerId ?: return
+        if (items.isEmpty()) return
+        val task = Transfer("", serverId, items, zip, tree = tree)
+        if (saveAs) {
+            picker.pending = task
+            when {
+                tree -> saveFolder.launch(null)
+                zip -> saveZip.launch(task.name)
+                else -> saveFile.launch(task.name)
             }
-        }
+        } else if (Build.VERSION.SDK_INT < 29 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            picker.pending = task
+            storage.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else submit(task)
     }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -198,35 +248,31 @@ fun LanFileClientScreen() {
             viewModel.reportError("需要相机权限才能扫描配对二维码")
         }
     }
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-
-    LaunchedEffect(state.activeDownloadCount) {
-        if (
-            state.activeDownloadCount > 0 &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
-
-    LaunchedEffect(state.downloadQueue) {
-        val finishedTasks = state.downloadQueue.filter { task ->
-            task.id !in notifiedDownloadIds &&
-                (task.status == DownloadTaskStatus.Succeeded || task.status == DownloadTaskStatus.Failed)
-        }
-        if (finishedTasks.isNotEmpty()) {
-            finishedTasks.forEach { task -> showDownloadNotification(context, task) }
-            notifiedDownloadIds = notifiedDownloadIds + finishedTasks.map { it.id }
-        }
-    }
-
     LanFileTheme(state.themeMode) {
+        pickupLink?.let { link ->
+            AlertDialog(onDismissRequest = { pickupLink = null }, title = { Text("打开临时取件页？") },
+                text = { Text("${link.host}\n仅在浏览器打开，不使用设备配对凭据。") },
+                confirmButton = { TextButton(onClick = {
+                    pickupLink = null
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, link).addCategory(Intent.CATEGORY_BROWSABLE)) }
+                        .onFailure { viewModel.reportError("未找到可打开此链接的浏览器") }
+                }) { Text("打开取件页") } },
+                dismissButton = { TextButton(onClick = { pickupLink = null }) { Text("取消") } })
+        }
+        if (showDownloads) {
+            DownloadPanel(queue, transfers) { showDownloads = false }
+        }
         if (showScanner) {
             QrScannerDialog(
                 onCode = { qrText ->
                     showScanner = false
-                    viewModel.applyPairingPayload(qrText)
+                    val link = qrText.toUri()
+                    if (link.scheme in setOf("http", "https") && !link.host.isNullOrBlank() && link.userInfo == null &&
+                        link.encodedPath.orEmpty().matches(Regex("/share/share-[a-f0-9]{12}")) &&
+                        !link.getQueryParameter("key").isNullOrBlank()) pickupLink = link
+                    else if (qrText.startsWith("WIFI:", ignoreCase = true))
+                        viewModel.reportError("这是入网码，请用系统相机或 Wi-Fi 设置扫描。连上后再扫取件码。")
+                    else viewModel.applyPairingPayload(qrText)
                 },
                 onDismiss = {
                     showScanner = false
@@ -234,6 +280,63 @@ fun LanFileClientScreen() {
                 onError = { message ->
                     showScanner = false
                     viewModel.reportError(message)
+                },
+            )
+        }
+
+        if (pendingDeleteItems.isNotEmpty()) {
+            val deleting = pendingDeleteItems
+            AlertDialog(
+                onDismissRequest = { pendingDeleteItems = emptyList() },
+                title = { Text(if (deleting.size == 1) "删除 ${deleting.first().name}？" else "删除 ${deleting.size} 项？") },
+                text = { Text("文件夹会连同其中内容永久删除，此操作无法撤销。") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingDeleteItems = emptyList()
+                            viewModel.deleteFiles(deleting)
+                        },
+                    ) {
+                        Text("删除", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteItems = emptyList() }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
+
+        pendingRenameItem?.let { item ->
+            AlertDialog(
+                onDismissRequest = { pendingRenameItem = null },
+                title = { Text("重命名") },
+                text = {
+                    OutlinedTextField(
+                        value = renameText,
+                        onValueChange = { renameText = it },
+                        label = { Text("新名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = renameText.trim().isNotEmpty() && renameText.trim() != item.name,
+                        onClick = {
+                            val newName = renameText
+                            pendingRenameItem = null
+                            viewModel.renameFile(item, newName)
+                        },
+                    ) {
+                        Text("保存")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingRenameItem = null }) {
+                        Text("取消")
+                    }
                 },
             )
         }
@@ -278,6 +381,10 @@ fun LanFileClientScreen() {
                         }
                     },
                     actions = {
+                        val count = transfers.count { it.active }
+                        TextButton(onClick = { showDownloads = true }) {
+                            Text(if (count > 0) "传输 ($count)" else "传输队列")
+                        }
                         if (state.isSyncing) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                         }
@@ -382,18 +489,30 @@ fun LanFileClientScreen() {
                             onBack = viewModel::goBack,
                             onOpenFolder = viewModel::openFolder,
                             onPreview = viewModel::previewFile,
-                            onDownload = viewModel::downloadFile,
-                            onSaveAs = { item ->
-                                pendingSaveAsItem = item
-                                saveAsLauncher.launch(item.name)
-                            },
+                            onDownload = { download(listOf(it)) },
+                            onSaveAs = { download(listOf(it), saveAs = true) },
                             onToggleSelection = viewModel::toggleFileSelection,
                             onSelectAll = viewModel::selectAllFiles,
                             onClearSelection = viewModel::clearSelection,
-                            onDownloadSelected = viewModel::downloadSelectedFiles,
-                            onDownloadSelectedZip = viewModel::downloadSelectedZip,
-                            onSaveSelectedAs = { saveFolderLauncher.launch(null) },
-                            onSaveSelectedZipAs = { saveZipLauncher.launch("LanFileServer-selected.zip") },
+                            onDownloadSelected = { download(state.selectedFiles) },
+                            onDownloadSelectedZip = { download(state.selectedItems, zip = true) },
+                            onSaveSelectedAs = { download(state.selectedFiles, saveAs = true, tree = true) },
+                            onSaveSelectedZipAs = { download(state.selectedItems, zip = true, saveAs = true) },
+                            onUpload = { directory ->
+                                val serverId = state.selectedServerId
+                                val folder = state.breadcrumbs.lastOrNull()
+                                val root = folder?.rootId
+                                if (serverId != null && root != null && state.canMutateCurrentFolder) {
+                                    picker.uploadTarget = Triple(serverId, root, folder.path)
+                                    if (directory) folderUpload.launch(null) else uploadLauncher.launch(arrayOf("*/*"))
+                                }
+                            },
+                            onDeleteSelected = { pendingDeleteItems = state.selectedItems },
+                            onRename = { item ->
+                                pendingRenameItem = item
+                                renameText = item.name
+                            },
+                            onDelete = { item -> pendingDeleteItems = listOf(item) },
                             onSortKey = viewModel::updateSortKey,
                             onToggleSortDirection = viewModel::toggleSortDirection,
                             onBreadcrumb = viewModel::goToBreadcrumb,
@@ -401,22 +520,6 @@ fun LanFileClientScreen() {
                                 .fillMaxWidth()
                                 .widthIn(max = contentMaxWidth),
                         )
-                    }
-
-                    if (state.downloadQueue.isNotEmpty() || state.downloadHistory.isNotEmpty()) {
-                        item(key = "downloads") {
-                            DownloadPanel(
-                                state = state,
-                                onRetry = viewModel::retryDownload,
-                                onDismissTask = viewModel::dismissDownloadTask,
-                                onClearHistory = viewModel::clearDownloadHistory,
-                                onOpen = { path, uri -> openDownloadedFile(context, path, uri) },
-                                onOpenDownloads = { openDownloadsFolder(context) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .widthIn(max = contentMaxWidth),
-                            )
-                        }
                     }
                 }
             }
@@ -591,6 +694,9 @@ private fun PairingPanel(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SectionTitle("连接与配对")
+            Button(onClick = onScanQr, enabled = !state.isLoading, modifier = Modifier.fillMaxWidth()) {
+                Text("扫码配对或取件")
+            }
             OutlinedTextField(
                 value = state.manualHost,
                 onValueChange = onHostChange,
@@ -609,7 +715,7 @@ private fun PairingPanel(
                 OutlinedTextField(
                     value = state.pairCode,
                     onValueChange = onPairCodeChange,
-                    label = { Text("配对码") },
+                    label = { Text("配对码 / 安全码") },
                     singleLine = true,
                     modifier = Modifier.weight(0.64f),
                 )
@@ -625,14 +731,6 @@ private fun PairingPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedButton(
-                    enabled = !state.isLoading,
-                    onClick = onScanQr,
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("扫描二维码")
-                }
                 OutlinedButton(
                     enabled = !state.isLoading,
                     onClick = onCheckServer,
@@ -672,11 +770,12 @@ private fun PairingPanel(
                     title = if (device.preferredAppBaseUrl.startsWith("https://", ignoreCase = true)) {
                         "HTTPS 身份校验已准备"
                     } else {
-                        "当前可能使用 HTTP 明文访问"
+                        "此地址不支持长期配对"
                     },
                     body = securityBody(
                         baseUrl = device.preferredAppBaseUrl.ifBlank { device.http?.baseUrl.orEmpty() },
-                        fingerprint = device.certificateFingerprint.ifBlank { device.https?.certificateFingerprint.orEmpty() },
+                        fingerprint = device.certificateFingerprint.orEmpty()
+                            .ifBlank { device.https?.certificateFingerprint.orEmpty() },
                     ),
                     warning = !device.preferredAppBaseUrl.startsWith("https://", ignoreCase = true),
                 )
@@ -759,11 +858,18 @@ private fun ServerSummary(
                 title = if (server.baseUrl.startsWith("https://", ignoreCase = true)) {
                     "HTTPS 访问"
                 } else {
-                    "HTTP 明文访问"
+                    "HTTP 配对已停用"
                 },
                 body = securityBody(server.baseUrl, server.certificateFingerprint),
                 warning = !server.baseUrl.startsWith("https://", ignoreCase = true),
             )
+            tokenExpiryBody(server.tokenExpiresAt)?.let { expiry ->
+                Text(
+                    expiry,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         IconButton(onClick = onRemove) {
             Icon(Icons.Filled.Delete, contentDescription = "移除")
@@ -817,14 +923,19 @@ private fun securityBody(baseUrl: String, fingerprint: String): String {
         trimmedBaseUrl.startsWith("https://", ignoreCase = true) && fingerprintText.isNotEmpty() ->
             "$trimmedBaseUrl\n证书 SHA-256：$fingerprintText"
         trimmedBaseUrl.startsWith("https://", ignoreCase = true) ->
-            "$trimmedBaseUrl\n未收到证书指纹，无法做服务器身份校验。"
+            "$trimmedBaseUrl\n使用系统证书链与域名校验；不会回退到 HTTP。"
         trimmedBaseUrl.startsWith("http://", ignoreCase = true) ->
-            "$trimmedBaseUrl\nHTTP 是明文访问，局域网内可能被嗅探；建议修复 HTTPS 端口或证书后重新检测。"
+            "$trimmedBaseUrl\n长期配对只允许 HTTPS。请检查服务端 HTTPS 端口或扫描设备配对码。"
         trimmedBaseUrl.isNotEmpty() ->
             "$trimmedBaseUrl\n未知协议，请确认服务器地址是否正确。"
         else ->
             "尚未收到服务器访问地址。"
     }
+}
+
+private fun tokenExpiryBody(expiresAt: String): String? {
+    val date = expiresAt.trim().take(10).takeIf { it.length == 10 } ?: return null
+    return "访问凭据签发时有效至 $date；实际状态以服务器授权为准。"
 }
 
 private fun shortFingerprint(fingerprint: String): String {
@@ -854,6 +965,10 @@ private fun BrowserPanel(
     onDownloadSelectedZip: () -> Unit,
     onSaveSelectedAs: () -> Unit,
     onSaveSelectedZipAs: () -> Unit,
+    onUpload: (Boolean) -> Unit,
+    onDeleteSelected: () -> Unit,
+    onRename: (FileItem) -> Unit,
+    onDelete: (FileItem) -> Unit,
     onSortKey: (FileSortKey) -> Unit,
     onToggleSortDirection: () -> Unit,
     onBreadcrumb: (Int) -> Unit,
@@ -925,6 +1040,16 @@ private fun BrowserPanel(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             OutlinedButton(
+                                enabled = state.canMutateCurrentFolder && !state.isLoading,
+                                onClick = { onUpload(false) },
+                            ) {
+                                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("上传文件")
+                            }
+                            OutlinedButton(enabled = state.canMutateCurrentFolder && !state.isLoading,
+                                onClick = { onUpload(true) }) { Text("上传文件夹") }
+                            OutlinedButton(
                                 enabled = state.files.isNotEmpty(),
                                 onClick = onSelectAll,
                             ) {
@@ -960,9 +1085,24 @@ private fun BrowserPanel(
                             ) {
                                 Text("另存 ZIP")
                             }
+                            OutlinedButton(
+                                enabled = selectedItemCount > 0 && state.canMutateCurrentFolder &&
+                                    state.selectedItems.none { it.path == "/" } && !state.isLoading,
+                                onClick = onDeleteSelected,
+                            ) {
+                                Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("删除所选")
+                            }
                         }
                         Text(
-                            "默认下载保存到 Downloads/LanFileServer；另存为可在系统窗口处理重名。",
+                            when {
+                                state.canMutateCurrentFolder ->
+                                    "默认下载保存到 Downloads/LanFileServer；删除文件夹会同时删除其中内容。"
+                                state.currentRootId != null ->
+                                    "当前客户端或共享目录为只读；上传、重命名和删除不可用。"
+                                else -> "进入共享目录后可上传文件；下载内容保存在 Downloads/LanFileServer。"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1004,6 +1144,9 @@ private fun BrowserPanel(
                     onPreview = { onPreview(item) },
                     onDownload = { onDownload(item) },
                     onSaveAs = { onSaveAs(item) },
+                    canMutate = state.canMutateCurrentFolder && item.path != "/",
+                    onRename = { onRename(item) },
+                    onDelete = { onDelete(item) },
                     onToggleSelection = { onToggleSelection(item) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
@@ -1012,67 +1155,130 @@ private fun BrowserPanel(
     }
 }
 
+/** 文件选择器打开期间保留原始服务器和选中项，不依赖刷新后的目录。 */
+class DownloadPicker : androidx.lifecycle.ViewModel() {
+    var pending: Transfer? = null
+    var uploadTarget: Triple<String, String, String>? = null
+}
+
 @Composable
-private fun DownloadPanel(
-    state: LanClientUiState,
-    onRetry: (String) -> Unit,
-    onDismissTask: (String) -> Unit,
-    onClearHistory: () -> Unit,
-    onOpen: (String?, String?) -> Unit,
-    onOpenDownloads: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Card(modifier = modifier, shape = RoundedCornerShape(8.dp)) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    SectionTitle("下载")
-                    Text(
-                        if (state.activeDownloadCount > 0) "队列中 ${state.activeDownloadCount} 个任务" else "队列空闲",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+private fun DownloadPanel(queue: DownloadQueue, transfers: List<Transfer>, dismiss: () -> Unit) {
+    val context = LocalContext.current
+    var direction by rememberSaveable { mutableStateOf(QueueDirection.All) }
+    var statusFilter by rememberSaveable { mutableStateOf(QueueStatus.All) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val visible = transfers.filter { it.matches(direction, statusFilter) &&
+        (it.id.contains(query.trim(), ignoreCase = true) || it.name.contains(query.trim(), ignoreCase = true)) }
+    var actionsOpen by remember { mutableStateOf(false) }
+    Dialog(onDismissRequest = dismiss) {
+        Surface(shape = MaterialTheme.shapes.large) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("传输队列", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { openDownloadsFolder(context) }) { Text("下载目录") }
                 }
-                TextButton(onClick = onOpenDownloads) {
-                    Text("打开位置")
+                val limits by queue.limits.collectAsStateWithLifecycle()
+                OutlinedTextField(query, { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    label = { Text("任务编号或文件名") })
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    LimitMenu("并发", limits.parallel, (1..4).toList(), { it.toString() }) {
+                        queue.configure(limits.copy(parallel = it))
+                    }
+                    val rates = com.jetbrains.kmpapp.downloads.TransferLimits.rates
+                    val label: (Int) -> String = {
+                        when {
+                            it == 0 -> "不限速"
+                            it < 1024 -> "$it KiB/s"
+                            else -> "${it / 1024} MiB/s"
+                        }
+                    }
+                    LimitMenu("上传", limits.uploadKiB, rates, label) { queue.configure(limits.copy(uploadKiB = it)) }
+                    LimitMenu("下载", limits.downloadKiB, rates, label) { queue.configure(limits.copy(downloadKiB = it)) }
                 }
-            }
-
-            state.downloadQueue.forEach { task ->
-                DownloadTaskRow(
-                    task = task,
-                    onRetry = { onRetry(task.id) },
-                    onDismiss = { onDismissTask(task.id) },
-                    onOpen = { onOpen(task.localPath, task.contentUri) },
-                )
-            }
-
-            if (state.downloadHistory.isNotEmpty()) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("历史", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    TextButton(onClick = onClearHistory) {
-                        Text("清空")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ChoiceMenu(direction.label, QueueDirection.entries, { it.label }) { direction = it }
+                    ChoiceMenu(statusFilter.label, QueueStatus.entries, { it.label }) { statusFilter = it }
+                    Box {
+                        TextButton(enabled = visible.isNotEmpty(), onClick = { actionsOpen = true }) {
+                            Text("批量操作")
+                        }
+                        DropdownMenu(actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                            QueueAction.entries.forEach { action ->
+                                val targets = visible.filter(action::accepts)
+                                DropdownMenuItem(text = { Text("${action.label}（${targets.size} 项）") },
+                                    enabled = targets.isNotEmpty(), onClick = {
+                                        actionsOpen = false
+                                        queue.controlBatch(targets.mapTo(hashSetOf()) { it.id }, action)
+                                    })
+                            }
+                        }
                     }
                 }
-                state.downloadHistory.take(6).forEach { history ->
-                    DownloadHistoryRow(
-                        history = history,
-                        onOpen = { onOpen(history.localPath, history.contentUri) },
-                    )
+                if (visible.isEmpty()) Text(if (transfers.isEmpty()) "暂无传输任务" else "没有符合条件的任务",
+                    Modifier.padding(vertical = 16.dp))
+                LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(visible, key = { it.id }) { task ->
+                        Column {
+                            Text(task.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                Text(task.id, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Text("尝试 ${task.attempts} 次", style = MaterialTheme.typography.bodySmall)
+                            if (!task.directoryOnly) {
+                                val scope = rememberCoroutineScope()
+                                var record by remember(task.id) { mutableStateOf("") }
+                                var querying by remember(task.id) { mutableStateOf(false) }
+                                TextButton(enabled = !querying, onClick = {
+                                    querying = true
+                                    scope.launch { try { record = queue.serverRecord(task) } finally { querying = false } }
+                                }) { Text(if (querying) "查询中" else "查询电脑端记录") }
+                                if (record.isNotEmpty()) Text(record, style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (task.lastError.isNotBlank()) Text(
+                                "最近异常 · ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(task.lastErrorAt))} · ${task.lastError}",
+                                style = MaterialTheme.typography.bodySmall)
+                            if (task.finishedAt > 0) Text(
+                                "完成 · ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(task.finishedAt))}",
+                                style = MaterialTheme.typography.bodySmall)
+                            task.folder?.let { Text(it, style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            val status = (if (task.upload) "上传" else "下载") + " · " + task.message.ifBlank { "等待中" }
+                            val size = if (task.total >= 0) " / " + formatBytes(task.total) else ""
+                            Text("$status · ${formatBytes(task.bytes)}$size", style = MaterialTheme.typography.bodySmall,
+                                color = if (task.stage == Stage.Failed) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (task.stage != Stage.Done) {
+                                if (task.total > 0) LinearProgressIndicator(
+                                    progress = { (task.bytes.toFloat() / task.total).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                                ) else if (task.stage == Stage.Running) {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                when (task.stage) {
+                                    Stage.Queued, Stage.Running -> TextButton(onClick = { queue.control(task.id, DownloadQueue.PAUSE) }) {
+                                        Text("暂停")
+                                    }
+                                    Stage.Paused, Stage.Failed -> TextButton(onClick = { queue.control(task.id, DownloadQueue.RESUME) }) {
+                                        Text(if (task.zip) "重新下载" else if (task.stage == Stage.Failed) "重试" else "继续")
+                                    }
+                                    Stage.Done -> if (!task.upload) TextButton(onClick = {
+                                        openDownloadedFile(context, task.localPath, task.output)
+                                    }) { Text("打开") }
+                                }
+                                TextButton(onClick = { queue.control(task.id, DownloadQueue.REMOVE) }) {
+                                    Text(if (task.stage == Stage.Done) "移除记录" else "取消")
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    val finished = visible.filter { it.stage == Stage.Done }
+                    TextButton(enabled = finished.isNotEmpty(),
+                        onClick = { queue.clearFinished(finished.mapTo(hashSetOf()) { it.id }) }) { Text("清除已完成") }
+                    TextButton(onClick = dismiss) { Text("关闭") }
                 }
             }
         }
@@ -1080,106 +1286,20 @@ private fun DownloadPanel(
 }
 
 @Composable
-private fun DownloadTaskRow(
-    task: DownloadTask,
-    onRetry: () -> Unit,
-    onDismiss: () -> Unit,
-    onOpen: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    task.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    task.status.label(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = task.status.color(),
-                )
-            }
-            Text(
-                "${task.kind.label()} · ${task.completedItems}/${task.totalItems} · 第 ${task.attempts.coerceAtLeast(1)} 次",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (task.message.isNotBlank()) {
-                Text(
-                    task.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (task.status == DownloadTaskStatus.Running || task.status == DownloadTaskStatus.Queued) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(
-                    enabled = task.localPath != null || task.contentUri != null,
-                    onClick = onOpen,
-                ) {
-                    Text("打开")
-                }
-                if (task.canRetry) {
-                    TextButton(onClick = onRetry) {
-                        Text("重试")
-                    }
-                }
-                TextButton(
-                    enabled = task.status != DownloadTaskStatus.Running,
-                    onClick = onDismiss,
-                ) {
-                    Text("移除")
-                }
-            }
-        }
-    }
+private fun LimitMenu(title: String, value: Int, options: List<Int>, label: (Int) -> String, select: (Int) -> Unit) {
+    ChoiceMenu("$title · ${label(value)}", options, label, select)
 }
 
 @Composable
-private fun DownloadHistoryRow(
-    history: DownloadHistoryItem,
-    onOpen: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                history.title,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                "${history.summary} · ${formatBytes(history.size)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        TextButton(
-            enabled = history.localPath != null || history.contentUri != null,
-            onClick = onOpen,
-        ) {
-            Text("打开")
+private fun <T> ChoiceMenu(title: String, options: List<T>, label: (T) -> String, select: (T) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { expanded = true }) { Text(title) }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { option -> DropdownMenuItem(text = { Text(label(option)) }, onClick = {
+                select(option)
+                expanded = false
+            }) }
         }
     }
 }
@@ -1239,8 +1359,12 @@ private fun FileRow(
     onPreview: () -> Unit,
     onDownload: () -> Unit,
     onSaveAs: () -> Unit,
+    canMutate: Boolean,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
     onToggleSelection: () -> Unit,
 ) {
+    var menuExpanded by remember(item.fileKey()) { mutableStateOf(false) }
     val rowClick = when {
         item.isFolder -> onOpenFolder
         canPreview -> onPreview
@@ -1268,31 +1392,20 @@ private fun FileRow(
         )
 
         Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    item.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (item.isFolder) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (canPreview) {
-                    Text(
-                        "可预览",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                    )
-                }
-            }
             Text(
-                if (item.isFolder) item.path else "${formatBytes(item.size)} · ${item.path}",
+                item.name,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (item.isFolder) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                buildString {
+                    append(if (item.isFolder) item.path else "${formatBytes(item.size)} · ${item.path}")
+                    if (canPreview) append(" · 可预览")
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (canPreview) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1306,23 +1419,62 @@ private fun FileRow(
                 )
             }
         }
-        if (item.isFolder) {
-            Icon(Icons.Filled.Add, contentDescription = null)
-        } else {
-            FlowRow(
-                horizontalArrangement = Arrangement.End,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier.widthIn(max = 190.dp),
+        Box {
+            IconButton(onClick = { menuExpanded = true }) {
+                Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
             ) {
-                TextButton(enabled = canPreview, onClick = onPreview) {
-                    Text("预览")
+                if (item.isFolder) {
+                    DropdownMenuItem(
+                        text = { Text("打开") },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenFolder()
+                        },
+                    )
+                } else {
+                    DropdownMenuItem(
+                        text = { Text("预览") },
+                        enabled = canPreview,
+                        onClick = {
+                            menuExpanded = false
+                            onPreview()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("下载") },
+                        onClick = {
+                            menuExpanded = false
+                            onDownload()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("另存为") },
+                        onClick = {
+                            menuExpanded = false
+                            onSaveAs()
+                        },
+                    )
                 }
-                TextButton(onClick = onDownload) {
-                    Text("下载")
-                }
-                TextButton(onClick = onSaveAs) {
-                    Text("另存为")
-                }
+                DropdownMenuItem(
+                    text = { Text("重命名") },
+                    enabled = canMutate,
+                    onClick = {
+                        menuExpanded = false
+                        onRename()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                    enabled = canMutate,
+                    onClick = {
+                        menuExpanded = false
+                        onDelete()
+                    },
+                )
             }
         }
     }
@@ -1400,32 +1552,6 @@ private fun FileSortKey.label(): String {
     }
 }
 
-private fun DownloadTaskKind.label(): String {
-    return when (this) {
-        DownloadTaskKind.Files -> "文件下载"
-        DownloadTaskKind.Zip -> "ZIP 打包"
-    }
-}
-
-private fun DownloadTaskStatus.label(): String {
-    return when (this) {
-        DownloadTaskStatus.Queued -> "等待"
-        DownloadTaskStatus.Running -> "进行中"
-        DownloadTaskStatus.Succeeded -> "完成"
-        DownloadTaskStatus.Failed -> "失败"
-    }
-}
-
-@Composable
-private fun DownloadTaskStatus.color(): Color {
-    return when (this) {
-        DownloadTaskStatus.Succeeded -> MaterialTheme.colorScheme.primary
-        DownloadTaskStatus.Failed -> MaterialTheme.colorScheme.error
-        DownloadTaskStatus.Running -> MaterialTheme.colorScheme.secondary
-        DownloadTaskStatus.Queued -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-}
-
 @Composable
 private fun PreviewDialog(
     preview: PreviewContent,
@@ -1445,10 +1571,14 @@ private fun PreviewDialog(
                 when (preview.kind) {
                     PreviewKind.Image -> {
                         val imageBitmap = remember(preview.imageBase64) {
+                            if (preview.imageBase64.isBlank()) return@remember null
                             val bytes = Base64.decode(preview.imageBase64, Base64.DEFAULT)
                             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
                         }
-                        if (imageBitmap == null) {
+                        if (preview.imageBase64.isBlank() && preview.streamUrl.isNotBlank()) {
+                            Text(formatBytes(preview.size), style = MaterialTheme.typography.bodySmall)
+                            Button(onClick = onOpenSystem) { Text("系统预览原图") }
+                        } else if (imageBitmap == null) {
                             Text("图片预览失败")
                         } else {
                             Image(
@@ -1502,7 +1632,7 @@ private fun PreviewDialog(
                 if (preview.streamUrl.isNotBlank() && (preview.kind == PreviewKind.Video || preview.kind == PreviewKind.Audio)) {
                     TextButton(onClick = {
                         val intent = Intent(Intent.ACTION_VIEW)
-                            .setData(Uri.parse(preview.streamUrl))
+                            .setData(preview.streamUrl.toUri())
                             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         runCatching { context.startActivity(Intent.createChooser(intent, "打开流媒体")) }
                             .onFailure {
@@ -1521,37 +1651,26 @@ private fun PreviewDialog(
 }
 
 @Composable
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private fun StreamPlayer(
     preview: PreviewContent,
     modifier: Modifier = Modifier,
 ) {
-    AndroidView(
-        modifier = modifier,
-        factory = { viewContext ->
-            VideoView(viewContext).apply {
-                val controller = MediaController(viewContext)
-                controller.setAnchorView(this)
-                setMediaController(controller)
-                val headers = if (preview.bearerToken.isBlank()) {
-                    emptyMap()
-                } else {
-                    mapOf("Authorization" to "Bearer ${preview.bearerToken}")
-                }
-                setVideoURI(Uri.parse(preview.streamUrl), headers)
-                setOnPreparedListener { mediaPlayer ->
-                    if (preview.kind == PreviewKind.Audio) {
-                        mediaPlayer.setVolume(1f, 1f)
-                    }
-                    start()
-                }
-            }
-        },
-        update = { view ->
-            if (!view.isPlaying) {
-                runCatching { view.start() }
-            }
-        },
-    )
+    val context = LocalContext.current
+    val player = remember(preview) {
+        val url = preview.streamUrl.toHttpUrl()
+        val origin = url.newBuilder().encodedPath("/").query(null).build().toString()
+        val client = secureLanClient(origin, preview.certificateFingerprint)
+        val source = OkHttpDataSource.Factory(client).setDefaultRequestProperties(
+            mapOf("Authorization" to "Bearer ${preview.bearerToken}"))
+        ExoPlayer.Builder(context).build().apply {
+            setMediaSource(ProgressiveMediaSource.Factory(source).createMediaSource(MediaItem.fromUri(preview.streamUrl)))
+            prepare()
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(player) { onDispose { player.release() } }
+    AndroidView(modifier = modifier, factory = { PlayerView(it) }, update = { it.player = player })
 }
 
 @Composable
@@ -1571,7 +1690,7 @@ private fun QrScannerDialog(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("扫描配对二维码", style = MaterialTheme.typography.titleMedium)
+                Text("扫描配对码或取件码", style = MaterialTheme.typography.titleMedium)
                 AndroidView(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1661,7 +1780,7 @@ private fun decodeQrCode(imageProxy: ImageProxy): String? {
 
 private fun openDownloadedFile(context: Context, path: String?, uriString: String?) {
     val uri = when {
-        !uriString.isNullOrBlank() && uriString.startsWith("content:") -> Uri.parse(uriString)
+        !uriString.isNullOrBlank() && uriString.startsWith("content:") -> uriString.toUri()
         !uriString.isNullOrBlank() && uriString.startsWith("file:") && !path.isNullOrBlank() -> {
             val file = File(path)
             if (!file.exists()) {
@@ -1706,60 +1825,6 @@ private fun openDownloadsFolder(context: Context) {
     }
 }
 
-private fun showDownloadNotification(context: Context, task: DownloadTask) {
-    if (
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-    ) {
-        return
-    }
-
-    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val channel = NotificationChannel(
-            DownloadNotificationChannelId,
-            "LanFileServer 下载",
-            NotificationManager.IMPORTANCE_DEFAULT,
-        )
-        manager.createNotificationChannel(channel)
-    }
-
-    val success = task.status == DownloadTaskStatus.Succeeded
-    val notification = NotificationCompat.Builder(context, DownloadNotificationChannelId)
-        .setSmallIcon(if (success) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
-        .setContentTitle(if (success) "下载完成" else "下载失败")
-        .setContentText(task.message.ifBlank { task.title })
-        .setAutoCancel(true)
-        .build()
-    manager.notify(task.id.hashCode(), notification)
-}
-
-private fun saveDocumentToTree(
-    context: Context,
-    treeUri: Uri,
-    fileName: String,
-    bytes: ByteArray,
-): DownloadedFile {
-    val resolver = context.contentResolver
-    val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-    runCatching { resolver.takePersistableUriPermission(treeUri, flags) }
-
-    val parentDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
-    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocumentId)
-    val safeName = fileName.toSafeFileName()
-    val mimeType = URLConnection.guessContentTypeFromName(safeName) ?: "application/octet-stream"
-    val targetUri = DocumentsContract.createDocument(resolver, parentUri, mimeType, safeName)
-        ?: error("无法创建 $safeName")
-    resolver.openOutputStream(targetUri)?.use { it.write(bytes) }
-        ?: error("无法写入 $safeName")
-    return DownloadedFile(
-        fileName = safeName,
-        localPath = targetUri.toString(),
-        size = bytes.size.toLong(),
-        contentUri = targetUri.toString(),
-    )
-}
-
 private fun savePreviewTempFile(
     context: Context,
     fileName: String,
@@ -1783,5 +1848,3 @@ private fun String.toSafeFileName(): String {
         if (char in arrayOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')) '-' else char
     }.joinToString("")
 }
-
-private const val DownloadNotificationChannelId = "lan_file_server_downloads"

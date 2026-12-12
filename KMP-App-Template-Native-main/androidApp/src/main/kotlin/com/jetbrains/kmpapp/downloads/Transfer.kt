@@ -1,0 +1,163 @@
+package com.jetbrains.kmpapp.downloads
+
+import com.jetbrains.kmpapp.data.BatchFileRequest
+import com.jetbrains.kmpapp.data.FileItem
+import com.jetbrains.kmpapp.data.FileSelection
+import com.jetbrains.kmpapp.data.LanApiException
+import com.jetbrains.kmpapp.data.PairedServer
+import com.jetbrains.kmpapp.data.baseUrl
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+@Serializable
+enum class Stage { Queued, Running, Paused, Failed, Done }
+
+@Serializable
+data class Transfer(
+    val id: String,
+    val serverId: String,
+    val items: List<FileItem>,
+    val zip: Boolean = false,
+    val destination: String? = null,
+    val tree: Boolean = false,
+    val stage: Stage = Stage.Queued,
+    val bytes: Long = 0,
+    val total: Long = -1,
+    val tag: String? = null,
+    val attempts: Int = 0,
+    val failures: Int = 0,
+    val message: String = "",
+    val output: String? = null,
+    val localPath: String? = null,
+    val upload: Boolean = false,
+    val sourceUri: String? = null,
+    val sourceHash: String? = null,
+    val sourceTree: String? = null,
+    val folder: String? = null,
+    val directoryOnly: Boolean = false,
+    val lastError: String = "",
+    val lastErrorAt: Long = 0,
+    val finishedAt: Long = 0,
+    val failureCategory: String? = null,
+) {
+    val name: String get() = if (zip) "LanFileServer-selected.zip" else items.single().name
+    val active: Boolean get() = stage == Stage.Running || stage == Stage.Queued
+}
+
+internal data class ResponsePlan(val append: Boolean, val total: Long, val tag: String?)
+
+/** 仅相同强 ETag、同一长度且覆盖直到文件末尾的 206 允许追加。 */
+internal fun responsePlan(
+    task: Transfer, offset: Long, status: Int, length: Long, etag: String?, range: String?,
+): ResponsePlan {
+    if (status !in 200..299) throw LanApiException(status, "服务器返回 $status")
+    val tag = etag?.takeIf { it.matches(Regex("\"[^\"\\s]+\"")) && !task.zip }
+    if (status == 200) return ResponsePlan(false, length, tag)
+    val parts = range?.let { Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(it)?.groupValues }
+    val end = parts?.get(2)?.toLongOrNull()
+    val full = parts?.get(3)?.toLongOrNull()
+    if (status != 206 || offset <= 0L || tag == null || tag != task.tag ||
+        parts?.get(1)?.toLongOrNull() != offset || full != task.total || full <= offset ||
+        end != full - 1 || (length >= 0 && length != full - offset)
+    ) throw IOException("服务器返回的续传范围不匹配")
+    return ResponsePlan(true, full, tag)
+}
+
+/** 一个下载仅信任该配对保存的叶证书，公共证书继续由系统验证。 */
+internal fun transferClient(server: PairedServer): OkHttpClient =
+    com.jetbrains.kmpapp.data.secureLanClient(server.baseUrl(), server.certificateFingerprint).newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS).build()
+
+internal class InterruptedTask : Exception()
+
+/** 每次恢复重新读取临时文件长度，不能把进度通知中的字节数当作磁盘已落盘长度。 */
+internal class TransferEngine(
+    private val client: Call.Factory,
+    private val server: PairedServer,
+    private val bandwidth: Bandwidth? = null,
+) {
+    fun fetch(
+        task: Transfer,
+        file: File,
+        register: (Call) -> Unit,
+        checkpoint: (Transfer) -> Unit,
+        progress: (Long) -> Unit,
+    ): Long {
+        val endpoint = server.baseUrl() + if (task.zip) "/api/download-zip" else "/api/download"
+        val url = endpoint.toHttpUrl().newBuilder()
+        val request = Request.Builder()
+            .header("X-Transfer-Id", task.id)
+            .header("Authorization", "Bearer ${server.token}")
+            .header("Accept-Encoding", "identity")
+        if (task.zip) {
+            val batch = BatchFileRequest(task.items.map { FileSelection(it.rootId, it.path) })
+            request.post(Json.encodeToString(batch).toRequestBody("application/json".toMediaType()))
+        } else {
+            val item = task.items.single()
+            url.addQueryParameter("rootId", item.rootId).addQueryParameter("path", item.path)
+        }
+        request.url(url.build())
+        var offset = file.length().takeIf { !task.zip && task.tag != null && it > 0 && it <= task.total } ?: 0L
+        if (offset > 0) {
+            // HEAD 只做预检；GET 仍须 If-Range，避免两次请求之间文件被替换。
+            val probe = client.newCall(request.build().newBuilder().head().build())
+            register(probe)
+            probe.execute().use { response ->
+                val code = response.code
+                if (code !in listOf(200, 404, 405, 501)) throw LanApiException(code, "服务器返回 $code")
+                if (code == 200 && (response.header("ETag") != task.tag ||
+                        response.header("Content-Length")?.toLongOrNull() != task.total)) {
+                    offset = 0
+                } else if (code == 200 && offset == task.total) {
+                    return offset
+                }
+            }
+        }
+        while (true) {
+            val next = request.build().newBuilder()
+            if (offset > 0) {
+                next.header("Range", "bytes=$offset-").header("If-Range", requireNotNull(task.tag))
+            }
+            val call = client.newCall(next.build())
+            register(call)
+            val response = call.execute()
+            if (offset > 0 && response.code == 416) {
+                response.close()
+                offset = 0
+                continue
+            }
+            response.use {
+                val plan = responsePlan(task, offset, it.code, it.body.contentLength(), it.header("ETag"), it.header("Content-Range"))
+                var count = if (plan.append) offset else 0L
+                FileOutputStream(file, plan.append).use { output ->
+                    // 必须先截断旧内容，再持久化新版本标识。
+                    checkpoint(task.copy(bytes = count, total = plan.total, tag = plan.tag))
+                    val input = it.body.byteStream()
+                    val chunk = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read < 0) break
+                        if (plan.total >= 0 && count + read > plan.total) throw IOException("响应长度超出预期")
+                        bandwidth?.pace(read) { if (call.isCanceled()) throw InterruptedTask() }
+                        output.write(chunk, 0, read)
+                        count += read
+                        progress(count)
+                    }
+                    if (plan.total >= 0 && count != plan.total) throw IOException("文件传输中断")
+                    output.fd.sync()
+                }
+                return count
+            }
+        }
+    }
+}

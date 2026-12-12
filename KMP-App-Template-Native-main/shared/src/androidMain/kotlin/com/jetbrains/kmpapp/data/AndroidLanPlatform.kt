@@ -20,29 +20,31 @@ import java.net.URLConnection
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
-import javax.net.ssl.TrustManagerFactory
 
 object AndroidLanContext {
     lateinit var appContext: Context
 }
 
 actual class KeyValueStore actual constructor() {
+    private val pairings by lazy { PairingVault(AndroidLanContext.appContext) }
     private val preferences by lazy {
         AndroidLanContext.appContext.getSharedPreferences("lan_file_server_client", Context.MODE_PRIVATE)
     }
 
     actual fun getString(key: String): String? {
+        if (key == PairingVault.KEY) return pairings.read()
         return preferences.getString(key, null)
     }
 
     actual fun putString(key: String, value: String) {
+        if (key == PairingVault.KEY) return pairings.write(value)
         preferences.edit().putString(key, value).apply()
     }
 
     actual fun remove(key: String) {
+        if (key == PairingVault.KEY) return pairings.write("{\"servers\":[]}")
         preferences.edit().remove(key).apply()
     }
 }
@@ -118,67 +120,54 @@ actual fun defaultClientName(): String {
         .ifBlank { "Android Client" }
 }
 
-actual fun createLanHttpClient(json: Json): HttpClient {
-    val defaultTrustManager = systemTrustManager()
-    val pinnedTrustManager = object : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            defaultTrustManager.checkClientTrusted(chain, authType)
-        }
-
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            val certificates = chain ?: emptyArray()
-            try {
-                defaultTrustManager.checkServerTrusted(chain, authType)
-            } catch (systemFailure: Exception) {
-                val hasPinnedCertificate = certificates.any { certificate ->
-                    LanCertificatePins.containsFingerprint(certificate.sha256Fingerprint())
+/** 缓存隔离的连接池；每个池只接受绑定的 HTTPS 源站及其固定叶证书。 */
+actual fun lanTransports(json: Json): (String, String?) -> HttpClient {
+    val cache = mutableMapOf<Pair<String, String?>, HttpClient>()
+    return { base, pin ->
+        val endpoint = okhttp3.HttpUrl.Companion.run { LanConnectionPolicy.secureBase(base).toHttpUrl() }
+        val origin = endpoint.newBuilder().encodedPath("/").build().toString()
+        val key = origin to pin?.takeIf { it.isNotEmpty() }
+        synchronized(cache) {
+            cache.getOrPut(key) { HttpClient(OkHttp) {
+                followRedirects = false
+                engine { preconfigured = secureLanClient(origin, key.second) }
+                install(ContentNegotiation) { json(json, contentType = ContentType.Any) }
+                install(HttpTimeout) {
+                    connectTimeoutMillis = 3500
+                    requestTimeoutMillis = 15000
+                    socketTimeoutMillis = 15000
                 }
-                if (!hasPinnedCertificate) {
-                    throw systemFailure
-                }
-            }
-        }
-
-        override fun getAcceptedIssuers(): Array<X509Certificate> = defaultTrustManager.acceptedIssuers
-    }
-
-    val sslContext = SSLContext.getInstance("TLS").apply {
-        init(null, arrayOf(pinnedTrustManager), SecureRandom())
-    }
-    val defaultHostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
-
-    return HttpClient(OkHttp) {
-        engine {
-            config {
-                sslSocketFactory(sslContext.socketFactory, pinnedTrustManager)
-                hostnameVerifier { host, session ->
-                    val expected = LanCertificatePins.expectedForHost(host)
-                    if (expected != null) {
-                        session.peerCertificates.any { certificate ->
-                            (certificate as? X509Certificate)?.sha256Fingerprint() == expected
-                        }
-                    } else {
-                        defaultHostnameVerifier.verify(host, session)
-                    }
-                }
-            }
-        }
-        install(ContentNegotiation) {
-            json(json, contentType = ContentType.Any)
-        }
-        install(HttpTimeout) {
-            connectTimeoutMillis = 3500
-            requestTimeoutMillis = 15000
-            socketTimeoutMillis = 15000
+            } }
         }
     }
 }
 
-private fun systemTrustManager(): X509TrustManager {
-    val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-        init(null as java.security.KeyStore?)
+/** 共享 API、后台传输与媒体预览使用同一套 TLS 校验；公共 CA 使用系统验证。 */
+fun secureLanClient(base: String, fingerprint: String?): okhttp3.OkHttpClient {
+    val endpoint = okhttp3.HttpUrl.Companion.run { LanConnectionPolicy.secureBase(base).toHttpUrl() }
+    val builder = okhttp3.OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .addInterceptor { chain ->
+            val url = chain.request().url
+            require(url.isHttps && url.host == endpoint.host && url.port == endpoint.port) { "拒绝跨源发送配对凭据" }
+            chain.proceed(chain.request())
+        }
+    if (!fingerprint.isNullOrBlank()) {
+        val pin = requireNotNull(LanCertificatePins.normalizeFingerprint(fingerprint))
+        val trust = object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+                throw java.security.cert.CertificateException()
+            }
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                val leaf = chain.firstOrNull() ?: throw java.security.cert.CertificateException()
+                leaf.checkValidity()
+                if (leaf.sha256Fingerprint() != pin) throw java.security.cert.CertificateException("配对证书不匹配")
+            }
+        }
+        val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), SecureRandom()) }
+        builder.sslSocketFactory(tls.socketFactory, trust).hostnameVerifier { host, _ -> host == endpoint.host }
     }
-    return factory.trustManagers.filterIsInstance<X509TrustManager>().single()
+    return builder.build()
 }
 
 private fun X509Certificate.sha256Fingerprint(): String {

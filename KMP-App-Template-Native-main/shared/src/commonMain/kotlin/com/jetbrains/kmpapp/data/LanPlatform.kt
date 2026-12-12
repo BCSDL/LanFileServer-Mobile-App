@@ -15,4 +15,4 @@ expect class FileDownloadStore() {
 
 expect fun defaultClientName(): String
 
-expect fun createLanHttpClient(json: Json): HttpClient
+expect fun lanTransports(json: Json): (String, String?) -> HttpClient

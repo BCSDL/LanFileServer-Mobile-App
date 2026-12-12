@@ -5,7 +5,7 @@ import com.jetbrains.kmpapp.data.LanClientRepository
 import com.jetbrains.kmpapp.data.LanClientStorage
 import com.jetbrains.kmpapp.data.LanFileServerApi
 import com.jetbrains.kmpapp.data.FileDownloadStore
-import com.jetbrains.kmpapp.data.createLanHttpClient
+import com.jetbrains.kmpapp.data.lanTransports
 import kotlinx.serialization.json.Json
 import org.koin.core.context.startKoin
 import org.koin.core.module.Module
@@ -21,13 +21,12 @@ val dataModule = module {
 
     single {
         val json: Json = get()
-        createLanHttpClient(json)
+        LanFileServerApi(json, lanTransports(json))
     }
 
     single { KeyValueStore() }
     single { FileDownloadStore() }
     single { LanClientStorage(get(), get()) }
-    single { LanFileServerApi(get(), get()) }
     single { LanClientRepository(get(), get(), get(), get()) }
 }
 

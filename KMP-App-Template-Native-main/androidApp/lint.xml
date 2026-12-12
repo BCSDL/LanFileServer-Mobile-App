@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- Vector gradients require the v24 qualifier even though the app's minimum SDK is 24. -->
+    <issue id="ObsoleteSdkInt">
+        <ignore path="src/main/res/drawable-v24" />
+    </issue>
+
+    <!-- Android 13 receives monochrome overrides from mipmap-anydpi-v33. -->
+    <issue id="MonochromeLauncherIcon">
+        <ignore path="src/main/res/mipmap-anydpi-v26/ic_launcher.xml" />
+        <ignore path="src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml" />
+    </issue>
+</lint>

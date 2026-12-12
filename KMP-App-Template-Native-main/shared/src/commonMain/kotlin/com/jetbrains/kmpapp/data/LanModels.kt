@@ -3,6 +3,12 @@ package com.jetbrains.kmpapp.data
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
+/** 不声明能力的旧版服务端仍按原有接口请求缩略图。 */
+@Serializable
+data class ServerCapabilities(
+    val thumbnails: Boolean = true,
+)
+
 @Serializable
 data class DeviceInfo(
     val scheme: String = "",
@@ -17,7 +23,8 @@ data class DeviceInfo(
     val preferredAppBaseUrl: String = "",
     val tempShareBaseUrl: String = "",
     val serverFingerprint: String = "",
-    val certificateFingerprint: String = "",
+    val certificateFingerprint: String? = null,
+    val capabilities: ServerCapabilities = ServerCapabilities(),
 )
 
 @Serializable
@@ -33,7 +40,7 @@ data class PairingPayload(
     val https: NetworkEndpointInfo? = null,
     val preferredAppBaseUrl: String = "",
     val tempShareBaseUrl: String = "",
-    val certificateFingerprint: String = "",
+    val certificateFingerprint: String? = null,
     val pairCode: String = "",
     val expiresAt: Long = 0,
 )
@@ -45,7 +52,7 @@ data class NetworkEndpointInfo(
     val port: Int = 0,
     val mode: String = "",
     val baseUrl: String = "",
-    val certificateFingerprint: String = "",
+    val certificateFingerprint: String? = null,
 )
 
 @Serializable
@@ -58,6 +65,7 @@ data class PairedServer(
     val baseUrl: String = "",
     val certificateFingerprint: String = "",
     val token: String,
+    val tokenExpiresAt: String = "",
     val permission: String = "readonly",
 )
 
@@ -70,6 +78,7 @@ data class FileItem(
     val size: Long = 0,
     val modifiedTime: Long = 0,
     val etag: String = "",
+    val permission: String = "",
 ) {
     val isFolder: Boolean
         get() = type == "folder"
@@ -109,6 +118,7 @@ data class PairStatusResponse(
     val status: String = "",
     val permission: String = "readonly",
     val expiresAt: String = "",
+    val clientTokenExpiresAt: String? = null,
     val token: String? = null,
     val server: ApprovedServerInfo? = null,
 )
@@ -123,7 +133,7 @@ data class ApprovedServerInfo(
     val http: NetworkEndpointInfo? = null,
     val https: NetworkEndpointInfo? = null,
     val preferredAppBaseUrl: String = "",
-    val certificateFingerprint: String = "",
+    val certificateFingerprint: String? = null,
 )
 
 @Serializable
@@ -135,6 +145,7 @@ data class Breadcrumb(
     val label: String,
     val rootId: String?,
     val path: String,
+    val permission: String = "",
 )
 
 enum class PreviewKind {
@@ -162,6 +173,7 @@ data class PreviewContent(
     val imageBase64: String = "",
     val streamUrl: String = "",
     val bearerToken: String = "",
+    val certificateFingerprint: String = "",
 )
 
 data class DownloadedFile(
@@ -175,6 +187,30 @@ data class DownloadedFile(
 data class FileSelection(
     val rootId: String = "",
     val path: String = "",
+)
+
+/** 从系统文件选择器复制到应用临时目录后准备流式上传的文件。 */
+data class UploadFile(
+    val name: String,
+    val localPath: String,
+    val size: Long,
+    val contentType: String = "application/octet-stream",
+)
+
+@Serializable
+data class FileRenameRequest(
+    val rootId: String,
+    val path: String,
+    val newName: String,
+)
+
+@Serializable
+data class FileMutationResponse(
+    val message: String = "",
+    val count: Int = 0,
+    val deletedCount: Int = 0,
+    val missingCount: Int = 0,
+    val item: FileItem? = null,
 )
 
 @Serializable
@@ -276,6 +312,19 @@ data class LanClientUiState(
 
     val canBrowse: Boolean
         get() = selectedServer != null
+
+    val canWrite: Boolean
+        get() = selectedServer?.permission?.lowercase() in setOf("readwrite", "admin")
+
+    val currentRootId: String?
+        get() = breadcrumbs.lastOrNull()?.rootId
+
+    val canMutateCurrentFolder: Boolean
+        get() {
+            val rootPermission = breadcrumbs.lastOrNull()?.permission.orEmpty().lowercase()
+            val rootAllowsWrite = rootPermission.isBlank() || rootPermission in setOf("readwrite", "admin")
+            return canWrite && currentRootId != null && rootAllowsWrite
+        }
 
     val selectedItems: List<FileItem>
         get() = files.filter { selectedFileKeys.contains(it.fileKey()) }

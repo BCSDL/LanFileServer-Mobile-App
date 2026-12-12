@@ -2,6 +2,11 @@ package com.jetbrains.kmpapp.data
 
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 
 class LanClientRepository(
@@ -10,14 +15,56 @@ class LanClientRepository(
     private val downloads: FileDownloadStore,
     private val json: Json,
 ) {
+    private val thumbnailSupport = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    private val capabilityLookup = Mutex()
+
+    private fun PairedServer.capabilityKey() = "$serverId|${baseUrl()}"
+
+    fun forgetCapabilities(server: PairedServer) {
+        thumbnailSupport.update { it - server.capabilityKey() }
+    }
+
+    // 恢复历史配对时不一定会经过设备发现；只在首次需要图片时查询，不改动已有证书固定信息。
+    private suspend fun supportsThumbnails(server: PairedServer): Boolean {
+        val key = server.capabilityKey()
+        thumbnailSupport.value[key]?.let { return it }
+        return capabilityLookup.withLock {
+            thumbnailSupport.value[key]?.let { return@withLock it }
+            val supported = try {
+                val device = api.getDevice(server.baseUrl())
+                device.deviceId != server.serverId || device.capabilities.thumbnails
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // 设备元数据读取失败不影响旧接口；501 仍能明确关闭缩略图请求。
+                true
+            }
+            thumbnailSupport.update { it + (key to supported) }
+            supported
+        }
+    }
+
+    private suspend fun imageThumbnail(server: PairedServer, item: FileItem, size: Int): ByteArray? {
+        if (!supportsThumbnails(server)) return null
+        return try {
+            api.thumbnail(server, item, size)
+        } catch (e: LanApiException) {
+            if (e.statusCode != 501) throw e
+            thumbnailSupport.update { it + (server.capabilityKey() to false) }
+            null
+        }
+    }
+
     /** 读取本地保存的服务器、主题和排序设置，组装界面的初始状态。 */
     fun initialState(): LanClientUiState {
-        val servers = storage.servers()
+        val saved = runCatching { storage.servers() }
+        val servers = saved.getOrDefault(emptyList()).filter { runCatching { it.baseUrl() }.isSuccess }
         servers.forEach { LanCertificatePins.remember(it) }
         return LanClientUiState(
             clientId = storage.getOrCreateClientId(),
             clientName = storage.clientName(),
             servers = servers,
+            error = if (saved.isFailure) "无法解密本机配对，请检查设备密钥；无法恢复时清除应用数据并重新配对" else if (servers.size != saved.getOrNull()?.size) "旧 HTTP 配对已停用，请扫描设备 HTTPS 配对码" else null,
             selectedServerId = servers.firstOrNull()?.serverId,
             themeMode = storage.themeMode(),
             sortKey = storage.fileSortKey(),
@@ -33,25 +80,18 @@ class LanClientRepository(
     /**
      * 根据手动输入、二维码和服务端发现信息生成连接候选地址。
      *
-     * HTTPS 优先，HTTP 仅作为局域网兼容回退，避免自签名证书端口暂时不可达时完全无法配对。
+     * 每次只尝试一个安全端点，不向备用主机重发配对码。
      */
     fun connectionCandidates(
         manualHost: String,
         manualPort: String,
         device: DeviceInfo?,
     ): List<String> {
-        val manual = runCatching { normalizeBaseUrl(manualHost, manualPort) }.getOrNull()
-        return buildList {
-            addIfNotBlank(manual)
-            addIfNotBlank(device?.preferredAppBaseUrl)
-            addIfNotBlank(device?.https?.baseUrl.takeIf { device?.https?.enabled == true })
-            addIfNotBlank(device?.http?.baseUrl)
-            if (device != null && device.host.isNotBlank() && device.port in 1..65535) {
-                addIfNotBlank("http://${device.host}:${device.port}")
-            }
-        }
-            .map { it.trimEnd('/') }
-            .distinct()
+        val endpoint = if (manualHost.isNotBlank()) normalizeBaseUrl(manualHost, manualPort) else
+            device?.preferredAppBaseUrl?.takeIf { isHttps(it) }
+                ?: device?.https?.baseUrl?.takeIf { device.https.enabled && isHttps(it) }
+                ?: error("请输入 HTTPS 地址或扫描设备配对码")
+        return listOf(LanConnectionPolicy.secureBase(endpoint))
     }
 
     /** 判断当前地址是否使用 HTTPS。 */
@@ -61,20 +101,21 @@ class LanClientRepository(
 
     /** 解析配对二维码，并提前保存二维码里携带的证书指纹。 */
     fun parsePairingPayload(text: String): PairingPayload {
-        val payload = json.decodeFromString<PairingPayload>(text.trim())
-        require(payload.scheme == "lan-file-access") { "不是 LanFileServer 配对二维码" }
-        require(payload.host.isNotBlank()) { "二维码缺少服务器地址" }
-        require(payload.port in 1..65535) { "二维码端口无效" }
-        require(payload.pairCode.length == 6) { "二维码配对码无效" }
-        rememberCertificatePin(payload.preferredBaseUrl(), payload.bestCertificateFingerprint())
+        val payload = json.decodePairingPayload(text)
+        val base = LanConnectionPolicy.secureBase(payload.preferredBaseUrl())
+        val pin = payload.bestCertificateFingerprint()
+        val known = storage.servers().filter { it.baseUrl.trimEnd('/') == base || it.serverId == payload.serverId }
+        require(known.none { it.certificateFingerprint.isNotBlank() &&
+            LanCertificatePins.normalizeFingerprint(it.certificateFingerprint) != LanCertificatePins.normalizeFingerprint(pin) }) {
+            "设备证书已改变，请先核对设备身份并移除旧配对"
+        }
+        rememberCertificatePin(base, pin)
         return payload
     }
 
-    /** 读取服务端设备信息，同时记录服务端声明的 HTTPS 证书指纹。 */
+    /** 只读取元数据。设备响应不能修改扫码或历史配对建立的信任。 */
     suspend fun getDevice(baseUrl: String): DeviceInfo {
-        return api.getDevice(baseUrl).also { device ->
-            rememberCertificatePin(device.preferredBaseUrl(), device.bestCertificateFingerprint())
-        }
+        return api.getDevice(baseUrl)
     }
 
     /** 提交配对请求，并保存用户当前设置的客户端名称。 */
@@ -97,8 +138,7 @@ class LanClientRepository(
     fun saveApprovedServer(response: PairStatusResponse, baseUrlOverride: String? = null): List<PairedServer> {
         val server = response.server ?: error("服务器信息为空")
         val token = response.token ?: error("服务器未返回访问 token")
-        val preferredBaseUrl = server.preferredBaseUrl()
-        val actualBaseUrl = baseUrlOverride?.takeIf { it.isNotBlank() }?.trimEnd('/') ?: preferredBaseUrl
+        val actualBaseUrl = LanConnectionPolicy.secureBase(baseUrlOverride?.takeIf { it.isNotBlank() } ?: server.preferredBaseUrl())
         val pairedServer = PairedServer(
             serverId = server.serverId,
             serverName = server.serverName,
@@ -108,23 +148,32 @@ class LanClientRepository(
             baseUrl = actualBaseUrl,
             certificateFingerprint = server.bestCertificateFingerprint(),
             token = token,
+            tokenExpiresAt = response.clientTokenExpiresAt.orEmpty(),
             permission = response.permission,
         )
-        rememberCertificatePin(preferredBaseUrl, pairedServer.certificateFingerprint)
+        require(LanCertificatePins.normalizeFingerprint(pairedServer.certificateFingerprint) == LanCertificatePins.expected(actualBaseUrl) &&
+            (pairedServer.certificateFingerprint.isBlank() || LanCertificatePins.normalizeFingerprint(pairedServer.certificateFingerprint) != null)) {
+            "审批返回的证书指纹与实际配对端点不一致，请重新扫描配对码"
+        }
         rememberCertificatePin(pairedServer.baseUrl(), pairedServer.certificateFingerprint)
-        return storage.upsertServer(pairedServer)
+        return storage.upsertServer(pairedServer).filter { runCatching { it.baseUrl() }.isSuccess }
     }
 
     /** 移除本地保存的服务器，通常用于用户手动删除或 token 被服务端撤销。 */
     fun removeServer(serverId: String): List<PairedServer> {
-        return storage.removeServer(serverId)
+        val removed = storage.servers().firstOrNull { it.serverId == serverId }
+        val kept = storage.removeServer(serverId)
+        if (removed != null && runCatching { removed.baseUrl() }.isSuccess && kept.none { it.baseUrl == removed.baseUrl }) {
+            LanCertificatePins.synchronize(removed.baseUrl, null)
+        }
+        return kept.filter { runCatching { it.baseUrl() }.isSuccess }
     }
 
     /** 服务端推送权限变化后，只更新本地权限字段，不影响 token 和指纹。 */
     fun updateServerPermission(serverId: String, permission: String): List<PairedServer> {
         return storage.updateServer(serverId) { server ->
             server.copy(permission = permission.ifBlank { server.permission })
-        }
+        }.filter { runCatching { it.baseUrl() }.isSuccess }
     }
 
     fun saveThemeMode(mode: ThemeMode) {
@@ -136,8 +185,8 @@ class LanClientRepository(
     }
 
     /** 记住服务端证书指纹，供平台网络层建立 HTTPS 连接时使用。 */
-    fun rememberCertificatePin(baseUrl: String, fingerprint: String) {
-        LanCertificatePins.remember(baseUrl, fingerprint)
+    fun rememberCertificatePin(baseUrl: String, fingerprint: String?) {
+        LanCertificatePins.synchronize(baseUrl, fingerprint)
     }
 
     suspend fun listFiles(
@@ -177,6 +226,35 @@ class LanClientRepository(
         return api.downloadZip(server, items)
     }
 
+    fun canWrite(server: PairedServer): Boolean {
+        return server.permission.lowercase() in setOf("readwrite", "admin")
+    }
+
+    suspend fun uploadFiles(
+        server: PairedServer,
+        rootId: String,
+        path: String,
+        files: List<UploadFile>,
+    ): FileMutationResponse {
+        require(canWrite(server)) { "当前客户端只有只读权限，不能上传文件" }
+        return api.uploadFiles(server, rootId, path, files)
+    }
+
+    suspend fun deleteFiles(server: PairedServer, items: List<FileItem>): FileMutationResponse {
+        require(canWrite(server)) { "当前客户端只有只读权限，不能删除文件" }
+        require(items.all(::rootAllowsWrite)) { "当前共享目录只有只读权限，不能删除文件" }
+        return api.deleteFiles(server, items)
+    }
+
+    suspend fun renameFile(server: PairedServer, item: FileItem, newName: String): FileMutationResponse {
+        require(canWrite(server)) { "当前客户端只有只读权限，不能重命名文件" }
+        require(rootAllowsWrite(item)) { "当前共享目录只有只读权限，不能重命名文件" }
+        val normalizedName = newName.trim()
+        require(normalizedName.isNotBlank()) { "新名称不能为空" }
+        require('/' !in normalizedName && '\\' !in normalizedName) { "名称不能包含路径分隔符" }
+        return api.renameFile(server, item, normalizedName)
+    }
+
     fun suggestedZipFileName(items: List<FileItem>): String {
         return zipFileName(items)
     }
@@ -185,8 +263,13 @@ class LanClientRepository(
         return !item.isFolder && previewKind(item) != null
     }
 
-    fun canAutoThumbnail(item: FileItem): Boolean {
-        return !item.isFolder && previewKind(item) != null
+    fun canAutoThumbnail(server: PairedServer, item: FileItem): Boolean {
+        if (item.isFolder) return false
+        return when (previewKind(item)) {
+            PreviewKind.Image -> thumbnailSupport.value[server.capabilityKey()] != false
+            PreviewKind.Text -> true
+            else -> false
+        }
     }
 
     @OptIn(ExperimentalEncodingApi::class)
@@ -196,14 +279,18 @@ class LanClientRepository(
             ?: throw IllegalStateException("该文件类型暂不支持在线预览，请下载后打开")
 
         return when (previewKind) {
-            PreviewKind.Image -> PreviewContent(
-                fileName = item.name,
-                kind = PreviewKind.Image,
-                rootId = item.rootId,
-                path = item.path,
-                size = item.size,
-                imageBase64 = Base64.encode(api.thumbnail(server, item, 1200)),
-            )
+            PreviewKind.Image -> {
+                val thumbnail = imageThumbnail(server, item, 512)
+                    ?: return systemPreview(server, item, PreviewKind.Image)
+                PreviewContent(
+                    fileName = item.name,
+                    kind = PreviewKind.Image,
+                    rootId = item.rootId,
+                    path = item.path,
+                    size = item.size,
+                    imageBase64 = Base64.encode(thumbnail),
+                )
+            }
             PreviewKind.Text -> PreviewContent(
                 fileName = item.name,
                 kind = PreviewKind.Text,
@@ -215,21 +302,25 @@ class LanClientRepository(
             PreviewKind.Pdf,
             PreviewKind.Video,
             PreviewKind.Audio,
-            PreviewKind.Office -> PreviewContent(
-                fileName = item.name,
-                kind = previewKind,
-                rootId = item.rootId,
-                path = item.path,
-                size = item.size,
-                streamUrl = api.streamUrl(server, item),
-                bearerToken = server.token,
-            )
+            PreviewKind.Office -> systemPreview(server, item, previewKind)
         }
     }
 
+    private fun systemPreview(server: PairedServer, item: FileItem, kind: PreviewKind) =
+        PreviewContent(
+            fileName = item.name,
+            kind = kind,
+            rootId = item.rootId,
+            path = item.path,
+            size = item.size,
+            streamUrl = api.streamUrl(server, item),
+            bearerToken = server.token,
+            certificateFingerprint = server.certificateFingerprint,
+        )
+
     suspend fun thumbnail(server: PairedServer, item: FileItem): PreviewContent? {
-        if (!canAutoThumbnail(item)) return null
-        return runCatching {
+        if (!canAutoThumbnail(server, item)) return null
+        return try {
             when (val kind = previewKind(item) ?: return null) {
                 PreviewKind.Image -> PreviewContent(
                     fileName = item.name,
@@ -237,7 +328,7 @@ class LanClientRepository(
                     rootId = item.rootId,
                     path = item.path,
                     size = item.size,
-                    imageBase64 = Base64.encode(api.thumbnail(server, item, 256)),
+                    imageBase64 = Base64.encode(imageThumbnail(server, item, 256) ?: return null),
                 )
                 PreviewKind.Text -> PreviewContent(
                     fileName = item.name,
@@ -252,7 +343,11 @@ class LanClientRepository(
                 PreviewKind.Audio,
                 PreviewKind.Office -> return null
             }
-        }.getOrNull()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
     suspend fun listenPairEvents(baseUrl: String, requestId: String, onEvent: suspend (ServerEvent) -> Unit) {
@@ -277,6 +372,10 @@ class LanClientRepository(
         }
     }
 
+    private fun rootAllowsWrite(item: FileItem): Boolean {
+        return item.permission.isBlank() || item.permission.lowercase() in setOf("readwrite", "admin")
+    }
+
     private fun zipFileName(items: List<FileItem>): String {
         val singleName = items.singleOrNull()?.name?.substringBeforeLast('.', items.single().name)
         val base = singleName?.ifBlank { null } ?: "LanFileServer-selected"
@@ -297,38 +396,19 @@ class LanClientRepository(
 private fun PairingPayload.preferredBaseUrl(): String {
     return preferredAppBaseUrl
         .ifBlank { https?.baseUrl.takeIf { https?.enabled == true }.orEmpty() }
-        .ifBlank { http?.baseUrl.orEmpty() }
-        .ifBlank { "http://$host:$port" }
+        .ifBlank { error("此设备未提供 HTTPS 配对地址，请先启用 HTTPS") }
 }
 
 private fun PairingPayload.bestCertificateFingerprint(): String {
-    return certificateFingerprint.ifBlank { https?.certificateFingerprint.orEmpty() }
-}
-
-private fun DeviceInfo.preferredBaseUrl(): String {
-    return preferredAppBaseUrl
-        .ifBlank { https?.baseUrl.takeIf { https?.enabled == true }.orEmpty() }
-        .ifBlank { http?.baseUrl.orEmpty() }
-        .ifBlank { "http://$host:$port" }
-}
-
-private fun DeviceInfo.bestCertificateFingerprint(): String {
-    return certificateFingerprint.ifBlank { https?.certificateFingerprint.orEmpty() }
+    return certificateFingerprint.orEmpty().ifBlank { https?.certificateFingerprint.orEmpty() }
 }
 
 private fun ApprovedServerInfo.preferredBaseUrl(): String {
     return preferredAppBaseUrl
         .ifBlank { https?.baseUrl.takeIf { https?.enabled == true }.orEmpty() }
-        .ifBlank { http?.baseUrl.orEmpty() }
-        .ifBlank { "http://$host:$port" }
+        .ifBlank { error("此设备未提供 HTTPS 配对地址，请先启用 HTTPS") }
 }
 
 private fun ApprovedServerInfo.bestCertificateFingerprint(): String {
-    return certificateFingerprint.ifBlank { https?.certificateFingerprint.orEmpty() }
-}
-
-private fun MutableList<String>.addIfNotBlank(value: String?) {
-    if (!value.isNullOrBlank()) {
-        add(value)
-    }
+    return certificateFingerprint.orEmpty().ifBlank { https?.certificateFingerprint.orEmpty() }
 }

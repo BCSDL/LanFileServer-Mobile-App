@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param(
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$DevOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,7 +13,7 @@ $signingDir = Join-Path $root "local-signing"
 $releaseUnsigned = Join-Path $root "androidApp\build\outputs\apk\release\androidApp-release-unsigned.apk"
 $alignedApk = Join-Path $distDir "LanFileServer-Mobile-release-aligned.apk"
 $releaseApk = Join-Path $distDir "LanFileServer-Mobile-release.apk"
-$devZip = Join-Path $root "LanFileServer-Mobile-Dev.zip"
+$devZip = Join-Path $distDir "LanFileServer-Mobile-Dev.zip"
 
 function New-RandomPassword {
     $bytes = New-Object byte[] 24
@@ -140,6 +141,11 @@ function Ensure-LocalKeystore {
 }
 
 function New-DevPackage {
+    $profile = Join-Path $root "harmonyApp\build-profile.json5"
+    if ((Test-Path -LiteralPath $profile) -and
+        (Select-String -LiteralPath $profile -Pattern 'storePassword|keyPassword|storeFile|certpath' -Quiet)) {
+        throw "Local Harmony signing settings found. Remove local signing settings before packaging sources."
+    }
     if (Test-Path $devZip) {
         Remove-Item -LiteralPath $devZip -Force
     }
@@ -147,13 +153,15 @@ function New-DevPackage {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::Open($devZip, "Create")
     try {
-        $excludeDirs = @(".git", ".gradle", ".kotlin", ".idea", "build", "dist", "local-signing", "xcuserdata", ".cxx", ".externalNativeBuild")
-        $excludeExtensions = @(".apk", ".aab", ".jks", ".keystore", ".ipa", ".zip")
+        $repositoryRoot = Split-Path -Parent $root
+        $excludeDirs = @(".git", ".gradle", ".kotlin", ".idea", ".vs", "build", "dist", "local-signing", "xcuserdata", ".cxx", ".externalNativeBuild")
+        $excludeDirs += @(".hvigor", "oh_modules", ".preview", ".local", "signingConfigs", "node_modules")
+        $excludeExtensions = @(".apk", ".aab", ".jks", ".keystore", ".ipa", ".zip", ".hap", ".app", ".p12", ".cer", ".p7b", ".csr", ".pem", ".key", ".log")
         $excludeFiles = @("local.properties", ".DS_Store")
-        $rootForUri = if ($root.EndsWith("\")) { $root } else { "$root\" }
+        $rootForUri = if ($repositoryRoot.EndsWith("\")) { $repositoryRoot } else { "$repositoryRoot\" }
         $rootUri = [Uri]$rootForUri
 
-        Get-ChildItem -Path $root -Recurse -File | ForEach-Object {
+        Get-ChildItem -Path $repositoryRoot -Recurse -File | ForEach-Object {
             $relative = [Uri]::UnescapeDataString($rootUri.MakeRelativeUri([Uri]$_.FullName).ToString())
             $parts = $relative -split "/"
             if ($parts | Where-Object { $excludeDirs -contains $_ }) {
@@ -175,6 +183,12 @@ function New-DevPackage {
 Push-Location $root
 try {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+    if ($DevOnly) {
+        New-DevPackage
+        Write-Host "Dev package: $devZip"
+        return
+    }
 
     if (-not $SkipBuild) {
         & ".\gradlew.bat" ":androidApp:assembleRelease" "--stacktrace"

@@ -7,7 +7,10 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.http.ContentType
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.UnsafeNumber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -16,7 +19,20 @@ import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSUserDefaults
 import platform.Foundation.NSUserDomainMask
+import platform.Foundation.NSURLAuthenticationMethodServerTrust
+import platform.Foundation.NSURLSessionAuthChallengeCancelAuthenticationChallenge
+import platform.Foundation.NSURLSessionAuthChallengePerformDefaultHandling
+import platform.Foundation.NSURLSessionAuthChallengeUseCredential
+import platform.Foundation.serverTrust
 import platform.UIKit.UIDevice
+import platform.CoreCrypto.CC_SHA256
+import platform.CoreCrypto.CC_SHA256_DIGEST_LENGTH
+import platform.CoreFoundation.CFDataGetBytePtr
+import platform.CoreFoundation.CFDataGetLength
+import platform.CoreFoundation.CFRelease
+import platform.Security.SecCertificateCopyData
+import platform.Security.SecTrustEvaluateWithError
+import platform.Security.SecTrustGetCertificateAtIndex
 import platform.posix.fclose
 import platform.posix.fopen
 import platform.posix.fwrite
@@ -82,8 +98,26 @@ actual fun defaultClientName(): String {
     return UIDevice.currentDevice.name.ifBlank { "iOS Client" }
 }
 
-actual fun createLanHttpClient(json: Json): HttpClient {
-    return HttpClient(Darwin) {
+actual fun lanTransports(json: Json): (String, String?) -> HttpClient {
+    val client = HttpClient(Darwin) {
+        followRedirects = false
+        engine {
+            handleChallenge { _, _, challenge, completionHandler ->
+                val host = challenge.protectionSpace.host.lowercase()
+                val expectedFingerprint = LanCertificatePins.expected(host, challenge.protectionSpace.port.toInt())
+                if (expectedFingerprint == null) {
+                    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, null)
+                    return@handleChallenge
+                }
+
+                val actualFingerprint = challenge.leafCertificateSha256()
+                if (actualFingerprint == expectedFingerprint) {
+                    completionHandler(NSURLSessionAuthChallengeUseCredential, challenge.proposedCredential)
+                } else {
+                    completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, null)
+                }
+            }
+        }
         install(ContentNegotiation) {
             json(json, contentType = ContentType.Any)
         }
@@ -92,6 +126,29 @@ actual fun createLanHttpClient(json: Json): HttpClient {
             requestTimeoutMillis = 15000
             socketTimeoutMillis = 15000
         }
+    }
+    return { _, _ -> client }
+}
+
+@OptIn(ExperimentalForeignApi::class, UnsafeNumber::class, ExperimentalUnsignedTypes::class)
+private fun platform.Foundation.NSURLAuthenticationChallenge.leafCertificateSha256(): String? {
+    if (protectionSpace.authenticationMethod != NSURLAuthenticationMethodServerTrust) return null
+    val trust = protectionSpace.serverTrust ?: return null
+    val certificate = SecTrustGetCertificateAtIndex(trust, 0) ?: return null
+    val data = SecCertificateCopyData(certificate) ?: return null
+
+    return try {
+        val length = CFDataGetLength(data)
+        val bytes = CFDataGetBytePtr(data) ?: return null
+        if (length <= 0) return null
+
+        val digest = UByteArray(CC_SHA256_DIGEST_LENGTH)
+        digest.usePinned { pinned ->
+            CC_SHA256(bytes, length.convert(), pinned.addressOf(0))
+        }
+        digest.joinToString("") { byte -> byte.toString(16).padStart(2, '0') }
+    } finally {
+        CFRelease(data)
     }
 }
 

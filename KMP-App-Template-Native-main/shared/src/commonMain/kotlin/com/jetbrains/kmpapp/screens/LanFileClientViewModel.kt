@@ -12,10 +12,12 @@ import com.jetbrains.kmpapp.data.FileItem
 import com.jetbrains.kmpapp.data.LanApiException
 import com.jetbrains.kmpapp.data.LanClientRepository
 import com.jetbrains.kmpapp.data.LanClientUiState
+import com.jetbrains.kmpapp.data.LanConnectionPolicy
 import com.jetbrains.kmpapp.data.PairedServer
 import com.jetbrains.kmpapp.data.ServerEvent
 import com.jetbrains.kmpapp.data.SortDirection
 import com.jetbrains.kmpapp.data.ThemeMode
+import com.jetbrains.kmpapp.data.UploadFile
 import com.jetbrains.kmpapp.data.fileKey
 import com.rickclephas.kmp.nativecoroutines.NativeCoroutinesState
 import com.rickclephas.kmp.observableviewmodel.ViewModel
@@ -57,15 +59,15 @@ class LanFileClientViewModel(
     }
 
     fun updateManualHost(value: String) {
-        _state.update { it.copy(manualHost = value, error = null) }
+        _state.update { it.copy(manualHost = value, discoveredDevice = null, pairCode = "", error = null) }
     }
 
     fun updateManualPort(value: String) {
-        _state.update { it.copy(manualPort = value.filter { char -> char.isDigit() }.take(5), error = null) }
+        _state.update { it.copy(manualPort = value.filter { char -> char.isDigit() }.take(5), discoveredDevice = null, pairCode = "", error = null) }
     }
 
     fun updatePairCode(value: String) {
-        _state.update { it.copy(pairCode = value.filter { char -> char.isDigit() }.take(6), error = null) }
+        _state.update { it.copy(pairCode = LanConnectionPolicy.sanitizePairCode(value), error = null) }
     }
 
     fun updateClientName(value: String) {
@@ -182,7 +184,7 @@ class LanFileClientViewModel(
                 manualHost = displayBaseUrl.ifBlank { device.host.ifBlank { it.manualHost } },
                 manualPort = baseUrl.portFromBaseUrl()
                     ?: (device.https?.port.takeIf { displayBaseUrl.isNotBlank() && repository.isHttps(displayBaseUrl) } ?: device.port).toString(),
-                message = "已连接到 ${device.deviceName.ifBlank { device.deviceId }}${fallbackNote(baseUrl, preferredBaseUrl)}",
+                message = "已连接到 ${device.deviceName.ifBlank { device.deviceId }}",
                 error = null,
             )
         }
@@ -191,17 +193,17 @@ class LanFileClientViewModel(
 
     fun requestPairing() = launchAction {
         val snapshot = _state.value
-        require(snapshot.pairCode.length == 6) { "请输入 6 位配对码" }
+        val pairCode = LanConnectionPolicy.normalizedPairCode(snapshot.pairCode)
+        require(LanConnectionPolicy.isValidPairCode(pairCode)) { "请输入配对码或公网安全码" }
         require(snapshot.pendingRequestId == null || snapshot.pendingStatus != "pending") {
             "已有待审批的配对请求，请等待 Windows 端处理或刷新审批状态"
         }
         val candidates = repository.connectionCandidates(snapshot.manualHost, snapshot.manualPort, snapshot.discoveredDevice)
         require(candidates.isNotEmpty()) { "服务器地址不能为空" }
-        val preferredBaseUrl = snapshot.discoveredDevice?.preferredAppBaseUrl.orEmpty()
         val result = firstSuccessful(candidates) { baseUrl ->
             repository.requestPairing(
                 baseUrl = baseUrl,
-                pairCode = snapshot.pairCode,
+                pairCode = pairCode,
                 clientId = snapshot.clientId,
                 clientName = snapshot.clientName,
             )
@@ -215,7 +217,7 @@ class LanFileClientViewModel(
                 pendingStatus = response.status,
                 manualHost = baseUrl,
                 manualPort = baseUrl.portFromBaseUrl() ?: it.manualPort,
-                message = "配对请求已提交，正在等待 Windows 端审批${fallbackNote(baseUrl, preferredBaseUrl)}",
+                message = "配对请求已提交，正在等待 Windows 端审批",
                 error = null,
             )
         }
@@ -280,7 +282,12 @@ class LanFileClientViewModel(
         val server = _state.value.selectedServer ?: return
         _state.update {
             it.copy(
-                breadcrumbs = it.breadcrumbs + Breadcrumb(item.name, item.rootId, item.path),
+                breadcrumbs = it.breadcrumbs + Breadcrumb(
+                    label = item.name,
+                    rootId = item.rootId,
+                    path = item.path,
+                    permission = item.permission.ifBlank { it.breadcrumbs.lastOrNull()?.permission.orEmpty() },
+                ),
                 selectedFileKeys = emptySet(),
                 message = "",
                 error = null,
@@ -332,6 +339,59 @@ class LanFileClientViewModel(
 
     fun clearSelection() {
         _state.update { it.copy(selectedFileKeys = emptySet(), error = null) }
+    }
+
+    fun uploadFiles(files: List<UploadFile>) = launchAction {
+        val snapshot = _state.value
+        val server = snapshot.selectedServer ?: error("请先选择服务器")
+        val current = snapshot.breadcrumbs.lastOrNull() ?: error("请先进入共享文件夹")
+        val rootId = current.rootId ?: error("请先进入一个共享文件夹再上传")
+        require(files.isNotEmpty()) { "请选择要上传的文件" }
+        val response = repository.uploadFiles(server, rootId, current.path, files)
+        loadFilesNow(server, rootId, current.path, showEmptyMessage = false)
+        _state.update {
+            it.copy(
+                message = response.message.ifBlank { "已上传 ${files.size} 个文件" },
+                error = null,
+            )
+        }
+    }
+
+    fun deleteFiles(items: List<FileItem>) = launchAction {
+        val snapshot = _state.value
+        val server = snapshot.selectedServer ?: error("请先选择服务器")
+        val current = snapshot.breadcrumbs.lastOrNull() ?: error("当前目录无效")
+        require(items.isNotEmpty()) { "请选择要删除的文件或文件夹" }
+        require(items.none { it.path == "/" }) { "不能删除共享根目录" }
+        val response = repository.deleteFiles(server, items)
+        loadFilesNow(server, current.rootId, current.path, showEmptyMessage = false)
+        _state.update {
+            it.copy(
+                selectedFileKeys = emptySet(),
+                message = response.message.ifBlank { "已删除 ${items.size} 项" },
+                error = null,
+            )
+        }
+    }
+
+    fun deleteSelectedFiles() {
+        deleteFiles(_state.value.selectedItems)
+    }
+
+    fun renameFile(item: FileItem, newName: String) = launchAction {
+        val snapshot = _state.value
+        val server = snapshot.selectedServer ?: error("请先选择服务器")
+        val current = snapshot.breadcrumbs.lastOrNull() ?: error("当前目录无效")
+        require(item.path != "/") { "不能重命名共享根目录" }
+        val response = repository.renameFile(server, item, newName)
+        loadFilesNow(server, current.rootId, current.path, showEmptyMessage = false)
+        _state.update {
+            it.copy(
+                selectedFileKeys = emptySet(),
+                message = response.message.ifBlank { "已重命名为 ${newName.trim()}" },
+                error = null,
+            )
+        }
     }
 
     fun downloadFile(item: FileItem) {
@@ -749,7 +809,12 @@ class LanFileClientViewModel(
             applyFileList(
                 server = server,
                 files = rootFiles,
-                breadcrumbs = rootBreadcrumbs() + Breadcrumb(singleRoot.name, singleRoot.rootId, singleRoot.path),
+                breadcrumbs = rootBreadcrumbs() + Breadcrumb(
+                    singleRoot.name,
+                    singleRoot.rootId,
+                    singleRoot.path,
+                    singleRoot.permission,
+                ),
                 showEmptyMessage = showEmptyMessage,
             )
             return
@@ -758,7 +823,7 @@ class LanFileClientViewModel(
         applyFileList(
             server = server,
             files = files,
-            breadcrumbs = null,
+            breadcrumbs = if (rootId == null && path == "/") rootBreadcrumbs() else null,
             showEmptyMessage = showEmptyMessage,
         )
     }
@@ -793,7 +858,7 @@ class LanFileClientViewModel(
         thumbnailJob?.cancel()
         val generation = ++thumbnailGeneration
         val candidates = files
-            .filter { repository.canAutoThumbnail(it) }
+            .filter { repository.canAutoThumbnail(server, it) }
             .take(MaxAutoPreviewCount)
         if (candidates.isEmpty()) return
 
@@ -850,6 +915,7 @@ class LanFileClientViewModel(
     private fun restartServerEvents() {
         serverEventsJob?.cancel()
         val server = _state.value.selectedServer ?: return
+        repository.forgetCapabilities(server)
 
         serverEventsJob = actionScope.launch {
             while (true) {
@@ -874,11 +940,65 @@ class LanFileClientViewModel(
     }
 
     private suspend fun handleServerEvent(event: ServerEvent) {
+        if (event.type == "device.updated") {
+            _state.value.selectedServer?.let(repository::forgetCapabilities)
+        }
         if (event.type == "clients.changed") {
             handleClientChangedEvent(event)
         }
+        if (event.type == "roots.changed") {
+            handleRootChangedEvent(event)
+        }
         if (event.shouldRefreshFiles()) {
             refreshCurrentFolderFromEvent()
+        }
+    }
+
+    private fun handleRootChangedEvent(event: ServerEvent) {
+        val rootId = event.data["rootId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return
+        val action = event.data["action"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val rootName = event.data["rootName"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val permission = event.data["permission"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val currentUsesRoot = _state.value.breadcrumbs.any { it.rootId == rootId }
+        if (!currentUsesRoot) return
+
+        if (action == "removed") {
+            _state.update {
+                it.copy(
+                    breadcrumbs = rootBreadcrumbs(),
+                    files = emptyList(),
+                    selectedFileKeys = emptySet(),
+                    previewableFileKeys = emptySet(),
+                    thumbnailPreviews = emptyMap(),
+                    message = "当前共享目录已被服务器移除",
+                    error = null,
+                )
+            }
+            return
+        }
+
+        if (permission.isNotBlank() || rootName.isNotBlank()) {
+            _state.update { state ->
+                state.copy(
+                    breadcrumbs = state.breadcrumbs.map { breadcrumb ->
+                        if (breadcrumb.rootId != rootId) {
+                            breadcrumb
+                        } else {
+                            breadcrumb.copy(
+                                label = rootName.takeIf { breadcrumb.path == "/" && it.isNotBlank() }
+                                    ?: breadcrumb.label,
+                                permission = permission.ifBlank { breadcrumb.permission },
+                            )
+                        }
+                    },
+                    message = if (permission.isNotBlank()) {
+                        "服务器已更新共享目录权限：${permissionLabel(permission)}"
+                    } else {
+                        "服务器已更新共享目录名称"
+                    },
+                    error = null,
+                )
+            }
         }
     }
 
@@ -886,9 +1006,10 @@ class LanFileClientViewModel(
         val eventClientId = event.data["clientId"]?.jsonPrimitive?.contentOrNull
         if (eventClientId != null && eventClientId != _state.value.clientId) return
 
+        val action = event.data["action"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val enabled = event.data["enabled"]?.jsonPrimitive?.booleanOrNull
-        if (enabled == false) {
-            handleAuthorizationFailure("服务器已禁用此客户端，请重新配对")
+        if (action == "removed" || enabled == false) {
+            handleAuthorizationFailure("服务器已撤销或禁用此客户端，请重新配对")
             return
         }
 
@@ -918,6 +1039,14 @@ class LanFileClientViewModel(
         } catch (e: LanApiException) {
             if (e.isAuthorizationFailure) {
                 handleAuthorizationFailure("服务器授权已失效，请重新配对")
+            } else if (e.isPermissionDenied) {
+                loadFilesNow(server, rootId = null, path = "/", showEmptyMessage = false)
+                _state.update {
+                    it.copy(
+                        message = "服务器已更新目录授权，已返回可访问目录",
+                        error = null,
+                    )
+                }
             }
         } catch (_: Exception) {
             // Explicit refresh still reports errors; event refresh should stay quiet.
@@ -971,6 +1100,8 @@ class LanFileClientViewModel(
             } catch (e: LanApiException) {
                 if (e.isAuthorizationFailure) {
                     handleAuthorizationFailure("服务器授权已失效，请重新配对")
+                } else if (e.isPermissionDenied) {
+                    _state.update { it.copy(error = "当前客户端或共享目录没有执行此操作的权限") }
                 } else {
                     _state.update { it.copy(error = e.message ?: "操作失败") }
                 }
@@ -1065,6 +1196,9 @@ class LanFileClientViewModel(
                 return ConnectionResult(baseUrl, block(baseUrl))
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: LanApiException) {
+                // 服务端已经响应；切换协议重试可能重复写操作，也会掩盖真实接口错误。
+                throw e
             } catch (e: Exception) {
                 lastError = e
             }
@@ -1073,18 +1207,6 @@ class LanFileClientViewModel(
         val tried = candidates.joinToString("、")
         val message = lastError?.message ?: "连接失败"
         throw IllegalStateException("无法连接服务器（已尝试：$tried）：$message")
-    }
-
-    private fun fallbackNote(usedBaseUrl: String, preferredBaseUrl: String): String {
-        return if (
-            preferredBaseUrl.isNotBlank() &&
-            repository.isHttps(preferredBaseUrl) &&
-            !repository.isHttps(usedBaseUrl)
-        ) {
-            "（HTTPS 暂不可达，已临时使用 HTTP）"
-        } else {
-            ""
-        }
     }
 
     private fun String.portFromBaseUrl(): String? {

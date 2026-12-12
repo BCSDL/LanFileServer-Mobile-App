@@ -2,7 +2,12 @@ package com.jetbrains.kmpapp.data
 
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.plugins.HttpTimeoutConfig
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.get
+import io.ktor.client.request.forms.MultiPartFormDataContent
+import io.ktor.client.request.forms.ChannelProvider
+import io.ktor.client.request.forms.formData
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.prepareGet
@@ -13,18 +18,28 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import io.ktor.utils.io.ByteReadChannel
+import kotlinx.io.buffered
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
 import io.ktor.utils.io.readLine
 import kotlinx.serialization.json.Json
 
 class LanFileServerApi(
-    private val client: HttpClient,
     private val json: Json,
+    private val transport: (String, String?) -> HttpClient,
 ) {
+    constructor(client: HttpClient, json: Json) : this(json, { _, _ -> client })
+
+    private fun pairing(base: String) = transport(LanConnectionPolicy.secureBase(base), LanCertificatePins.expected(base))
+    private fun paired(server: PairedServer) = transport(server.baseUrl(), server.certificateFingerprint)
+
     suspend fun getDevice(baseUrl: String): DeviceInfo {
-        return client.get("$baseUrl/api/device").checkedBody()
+        return pairing(baseUrl).get("$baseUrl/api/device").checkedBody()
     }
 
     suspend fun requestPairing(
@@ -33,14 +48,14 @@ class LanFileServerApi(
         clientId: String,
         clientName: String,
     ): PairRequestResponse {
-        return client.post("$baseUrl/api/pair/request") {
+        return pairing(baseUrl).post("$baseUrl/api/pair/request") {
             contentType(ContentType.Application.Json)
             setBody(PairRequestBody(pairCode, clientId, clientName))
         }.checkedBody()
     }
 
     suspend fun pairStatus(baseUrl: String, requestId: String): PairStatusResponse {
-        return client.get("$baseUrl/api/pair/status") {
+        return pairing(baseUrl).get("$baseUrl/api/pair/status") {
             parameter("requestId", requestId)
         }.checkedBody()
     }
@@ -52,7 +67,7 @@ class LanFileServerApi(
         sortKey: FileSortKey,
         direction: SortDirection,
     ): List<FileItem> {
-        return client.get("${server.baseUrl()}/api/files") {
+        return paired(server).get("${server.baseUrl()}/api/files") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             if (!rootId.isNullOrBlank()) {
                 parameter("rootId", rootId)
@@ -64,7 +79,7 @@ class LanFileServerApi(
     }
 
     suspend fun download(server: PairedServer, item: FileItem): ByteArray {
-        val response = client.get("${server.baseUrl()}/api/download") {
+        val response = paired(server).get("${server.baseUrl()}/api/download") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             parameter("rootId", item.rootId)
             parameter("path", item.path)
@@ -76,7 +91,7 @@ class LanFileServerApi(
     }
 
     suspend fun downloadZip(server: PairedServer, items: List<FileItem>): ByteArray {
-        val response = client.post("${server.baseUrl()}/api/download-zip") {
+        val response = paired(server).post("${server.baseUrl()}/api/download-zip") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             contentType(ContentType.Application.Json)
             setBody(BatchFileRequest(items.map { FileSelection(rootId = it.rootId, path = it.path) }))
@@ -87,8 +102,66 @@ class LanFileServerApi(
         return response.bodyAsBytes()
     }
 
+    /** 上传文件到当前共享目录；文件名由系统文件选择器提供。 */
+    suspend fun uploadFiles(
+        server: PairedServer,
+        rootId: String,
+        path: String,
+        files: List<UploadFile>,
+    ): FileMutationResponse {
+        require(files.isNotEmpty()) { "请选择要上传的文件" }
+        return try {
+            paired(server).post("${server.baseUrl()}/api/upload") {
+                header(HttpHeaders.Authorization, "Bearer ${server.token}")
+                parameter("rootId", rootId)
+                parameter("path", path)
+                setBody(
+                    MultiPartFormDataContent(
+                        formData {
+                            files.forEach { file ->
+                                append(
+                                    key = "files",
+                                    value = ChannelProvider(file.size) {
+                                        ByteReadChannel(SystemFileSystem.source(Path(file.localPath)).buffered())
+                                    },
+                                    headers = Headers.build {
+                                        append(HttpHeaders.ContentDisposition, "filename=\"${file.name.toMultipartFileName()}\"")
+                                        append(HttpHeaders.ContentType, file.contentType.ifBlank { "application/octet-stream" })
+                                    },
+                                )
+                            }
+                        }
+                    )
+                )
+            }.checkedBody()
+        } finally {
+            files.forEach { file ->
+                runCatching { SystemFileSystem.delete(Path(file.localPath), mustExist = false) }
+            }
+        }
+    }
+
+    /** 删除一个或多个文件/文件夹。 */
+    suspend fun deleteFiles(server: PairedServer, items: List<FileItem>): FileMutationResponse {
+        require(items.isNotEmpty()) { "请选择要删除的文件或文件夹" }
+        return paired(server).post("${server.baseUrl()}/api/files/delete") {
+            header(HttpHeaders.Authorization, "Bearer ${server.token}")
+            contentType(ContentType.Application.Json)
+            setBody(BatchFileRequest(items.map { FileSelection(rootId = it.rootId, path = it.path) }))
+        }.checkedBody()
+    }
+
+    /** 重命名一个文件或文件夹，不允许移动到其他目录。 */
+    suspend fun renameFile(server: PairedServer, item: FileItem, newName: String): FileMutationResponse {
+        return paired(server).post("${server.baseUrl()}/api/files/rename") {
+            header(HttpHeaders.Authorization, "Bearer ${server.token}")
+            contentType(ContentType.Application.Json)
+            setBody(FileRenameRequest(rootId = item.rootId, path = item.path, newName = newName))
+        }.checkedBody()
+    }
+
     suspend fun view(server: PairedServer, item: FileItem): ByteArray {
-        val response = client.get("${server.baseUrl()}/api/view") {
+        val response = paired(server).get("${server.baseUrl()}/api/view") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             parameter("rootId", item.rootId)
             parameter("path", item.path)
@@ -100,7 +173,7 @@ class LanFileServerApi(
     }
 
     suspend fun textPreview(server: PairedServer, item: FileItem, maxChars: Int): TextPreviewResponse {
-        return client.get("${server.baseUrl()}/api/preview/text") {
+        return paired(server).get("${server.baseUrl()}/api/preview/text") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             parameter("rootId", item.rootId)
             parameter("path", item.path)
@@ -109,7 +182,7 @@ class LanFileServerApi(
     }
 
     suspend fun thumbnail(server: PairedServer, item: FileItem, size: Int): ByteArray {
-        val response = client.get("${server.baseUrl()}/api/thumbnail") {
+        val response = paired(server).get("${server.baseUrl()}/api/thumbnail") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             parameter("rootId", item.rootId)
             parameter("path", item.path)
@@ -126,36 +199,37 @@ class LanFileServerApi(
     }
 
     suspend fun listenPairEvents(baseUrl: String, requestId: String, onEvent: suspend (ServerEvent) -> Unit) {
-        client.prepareGet("$baseUrl/api/pair/events") {
+        pairing(baseUrl).prepareGet("$baseUrl/api/pair/events") {
             parameter("requestId", requestId)
+            configureSseTimeout()
         }.executeSse(onEvent)
     }
 
     suspend fun listenServerEvents(server: PairedServer, onEvent: suspend (ServerEvent) -> Unit) {
-        client.prepareGet("${server.baseUrl()}/api/events") {
+        paired(server).prepareGet("${server.baseUrl()}/api/events") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
+            configureSseTimeout()
         }.executeSse(onEvent)
+    }
+
+    /** SSE 请求允许长期保持连接；45 秒无数据才由客户端重连。 */
+    private fun io.ktor.client.request.HttpRequestBuilder.configureSseTimeout() {
+        timeout {
+            requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+            socketTimeoutMillis = 45_000
+        }
     }
 
     fun normalizeBaseUrl(address: String, port: String): String {
         val trimmedAddress = address.trim().trimEnd('/')
         require(trimmedAddress.isNotBlank()) { "服务器地址不能为空" }
 
-        val withScheme = if (trimmedAddress.startsWith("http://") || trimmedAddress.startsWith("https://")) {
-            trimmedAddress
-        } else {
-            "http://$trimmedAddress"
-        }
-
-        val hostPart = withScheme.substringAfter("://")
-        val hasPort = hostPart.substringBefore("/").contains(":")
-        if (hasPort) {
-            return withScheme
-        }
-
-        val normalizedPort = port.trim().ifBlank { "5000" }
+        if (trimmedAddress.contains("://")) return LanConnectionPolicy.secureBase(trimmedAddress)
+        val host = trimmedAddress.substringBefore('/')
+        val hasPort = if (host.startsWith("[")) host.substringAfter(']').startsWith(':') else ':' in host
+        val normalizedPort = port.trim().ifBlank { "5443" }
         require(normalizedPort.toIntOrNull() in 1..65535) { "端口号无效" }
-        return "$withScheme:$normalizedPort"
+        return LanConnectionPolicy.secureBase("https://" + if (hasPort) trimmedAddress else "$trimmedAddress:$normalizedPort")
     }
 
     private suspend inline fun <reified T> HttpResponse.checkedBody(): T {
@@ -198,7 +272,7 @@ class LanFileServerApi(
     }
 }
 
-fun PairedServer.baseUrl(): String = baseUrl.ifBlank { "http://$host:$port" }.trimEnd('/')
+fun PairedServer.baseUrl(): String = LanConnectionPolicy.secureBase(baseUrl)
 
 private fun String.urlEncode(): String {
     return encodeToByteArray().joinToString("") { byte ->
@@ -208,4 +282,14 @@ private fun String.urlEncode(): String {
             else -> "%${value.toString(16).uppercase().padStart(2, '0')}"
         }
     }
+}
+
+private fun String.toMultipartFileName(): String {
+    return trim()
+        .ifBlank { "upload.bin" }
+        .replace("\\", "-")
+        .replace("/", "-")
+        .replace("\"", "'")
+        .replace("\r", "")
+        .replace("\n", "")
 }

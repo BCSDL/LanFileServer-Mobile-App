@@ -62,8 +62,7 @@ class LanClientStorage(
     /** 返回本地保存的所有已配对服务器。 */
     fun servers(): List<PairedServer> {
         val stored = settings.getString(ServersKey) ?: return emptyList()
-        return runCatching { json.decodeFromString<StoredServers>(stored).servers }
-            .getOrDefault(emptyList())
+        return json.decodeFromString<StoredServers>(stored).servers
     }
 
     /** 整体保存服务器列表，供增删改操作统一落盘。 */

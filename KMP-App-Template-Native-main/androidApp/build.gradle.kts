@@ -8,6 +8,11 @@ plugins {
 
 dependencies {
     implementation(projects.shared)
+    implementation(libs.androidx.work)
+    implementation(libs.okhttp)
+    implementation(libs.media3.player)
+    implementation(libs.media3.okhttp)
+    implementation(libs.media3.ui)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.core)
@@ -25,6 +30,12 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.network.ktor)
     implementation(libs.zxing.core)
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.ktor.client.core)
+    implementation(libs.kotlinx.serialization.json)
+    testImplementation(libs.ktor.client.mock)
+    testImplementation(libs.ktor.client.content.negotiation)
+    testImplementation(libs.ktor.serialization.kotlinx.json)
 }
 
 android {
@@ -35,8 +46,11 @@ android {
         applicationId = "com.jetbrains.kmpapp"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 8
+        versionName = "1.7.0"
+        if (providers.gradleProperty("isolatedQueueCheck").orNull == "true") {
+            testInstrumentationRunner = "com.jetbrains.kmpapp.downloads.QueueCheckRunner"
+        }
     }
     packaging {
         resources {
@@ -44,6 +58,11 @@ android {
         }
     }
     buildTypes {
+        getByName("debug") {
+            if (providers.gradleProperty("isolatedQueueCheck").orNull == "true") {
+                applicationIdSuffix = ".queuecheck"
+            }
+        }
         getByName("release") {
             isMinifyEnabled = false
         }

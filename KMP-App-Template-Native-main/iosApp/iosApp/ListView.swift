@@ -3,6 +3,10 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import AVKit
+import CryptoKit
+import QuickLook
+import Security
+import UniformTypeIdentifiers
 import KMPObservableViewModelSwiftUI
 import Shared
 
@@ -12,6 +16,13 @@ struct ListView: View {
         repository: KoinDependencies().lanClientRepository
     )
     @State private var showingScanner = false
+    @State private var showingFileImporter = false
+    @State private var pendingDeleteItems: [FileItem] = []
+    @State private var pendingRenameItem: FileItem?
+    @State private var renameText = ""
+    @State private var exportBatch: ExportBatch?
+    @State private var exportTempDirectory: URL?
+    @State private var isPreparingExport = false
 
     var body: some View {
         let state = viewModel.state
@@ -55,6 +66,18 @@ struct ListView: View {
                         onClearSelection: viewModel.clearSelection,
                         onDownloadSelected: viewModel.downloadSelectedFiles,
                         onDownloadZip: viewModel.downloadSelectedZip,
+                        onSaveSelectedAs: {
+                            guard let server = state.selectedServer else { return }
+                            prepareBatchExport(files: state.selectedFiles, server: server)
+                        },
+                        onUpload: { showingFileImporter = true },
+                        onDeleteSelected: { pendingDeleteItems = state.selectedItems },
+                        onRename: { item in
+                            pendingRenameItem = item
+                            renameText = item.name
+                        },
+                        onDelete: { pendingDeleteItems = [$0] },
+                        isPreparingExport: isPreparingExport,
                         onSortName: viewModel.sortByName,
                         onSortModified: viewModel.sortByModified,
                         onSortSize: viewModel.sortBySize,
@@ -102,6 +125,68 @@ struct ListView: View {
                     PreviewSheet(preview: preview, onClose: viewModel.closePreview)
                 }
             }
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: [.data],
+                allowsMultipleSelection: true
+            ) { result in
+                do {
+                    let urls = try result.get()
+                    let uploadDirectory = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("LanFileServerUploads", isDirectory: true)
+                    try? FileManager.default.removeItem(at: uploadDirectory)
+                    var files: [UploadFile] = []
+                    do {
+                        for url in urls {
+                            files.append(try loadUploadFile(url))
+                        }
+                    } catch {
+                        try? FileManager.default.removeItem(at: uploadDirectory)
+                        throw error
+                    }
+                    viewModel.uploadFiles(files: files)
+                } catch {
+                    viewModel.reportError(message: error.localizedDescription)
+                }
+            }
+            .sheet(item: $exportBatch, onDismiss: cleanupExportDirectory) { batch in
+                DocumentExporter(urls: batch.urls)
+            }
+            .alert(
+                pendingDeleteItems.count == 1
+                    ? "删除 \(pendingDeleteItems.first?.name ?? "所选项目")？"
+                    : "删除 \(pendingDeleteItems.count) 项？",
+                isPresented: Binding(
+                    get: { !pendingDeleteItems.isEmpty },
+                    set: { if !$0 { pendingDeleteItems = [] } }
+                )
+            ) {
+                Button("取消", role: .cancel) { pendingDeleteItems = [] }
+                Button("删除", role: .destructive) {
+                    let deleting = pendingDeleteItems
+                    pendingDeleteItems = []
+                    viewModel.deleteFiles(items: deleting)
+                }
+            } message: {
+                Text("文件夹会连同其中内容永久删除，此操作无法撤销。")
+            }
+            .alert(
+                "重命名",
+                isPresented: Binding(
+                    get: { pendingRenameItem != nil },
+                    set: { if !$0 { pendingRenameItem = nil } }
+                )
+            ) {
+                TextField("新名称", text: $renameText)
+                Button("取消", role: .cancel) { pendingRenameItem = nil }
+                Button("保存") {
+                    if let item = pendingRenameItem {
+                        viewModel.renameFile(item: item, newName: renameText)
+                    }
+                    pendingRenameItem = nil
+                }
+                .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(action: viewModel.loadCurrentFolder) {
@@ -111,6 +196,57 @@ struct ListView: View {
                 }
             }
         }
+    }
+
+    private func prepareBatchExport(files: [FileItem], server: PairedServer) {
+        guard !files.isEmpty else {
+            viewModel.reportError(message: "请选择要另存为的文件")
+            return
+        }
+        guard !isPreparingExport else { return }
+        isPreparingExport = true
+
+        Task {
+            var preparedDirectory: URL?
+            do {
+                let directory = try makeCleanTemporaryDirectory(name: "LanFileServerExport")
+                preparedDirectory = directory
+                let downloader = PinnedDocumentDownloader(
+                    bearerToken: server.token,
+                    certificateFingerprint: server.certificateFingerprint
+                )
+                var urls: [URL] = []
+                for item in files {
+                    let remoteURL = try streamURL(server: server, item: item)
+                    urls.append(try await downloader.download(
+                        remoteURL: remoteURL,
+                        fileName: item.name,
+                        destinationDirectory: directory
+                    ))
+                }
+                await MainActor.run {
+                    exportTempDirectory = directory
+                    exportBatch = ExportBatch(urls: urls)
+                    isPreparingExport = false
+                    viewModel.clearMessage()
+                }
+            } catch {
+                if let preparedDirectory {
+                    try? FileManager.default.removeItem(at: preparedDirectory)
+                }
+                await MainActor.run {
+                    isPreparingExport = false
+                    viewModel.reportError(message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func cleanupExportDirectory() {
+        if let directory = exportTempDirectory {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        exportTempDirectory = nil
     }
 }
 
@@ -208,8 +344,10 @@ private struct PairingPanel: View {
                 TextField("端口", text: portBinding)
                     .keyboardType(.numberPad)
                     .textFieldStyle(.roundedBorder)
-                TextField("配对码", text: pairCodeBinding)
-                    .keyboardType(.numberPad)
+                TextField("配对码 / 安全码", text: pairCodeBinding)
+                    .keyboardType(.asciiCapable)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -257,9 +395,9 @@ private struct PairingPanel: View {
                         baseUrl: device.preferredAppBaseUrl.isEmpty
                             ? (device.http?.baseUrl ?? "")
                             : device.preferredAppBaseUrl,
-                        fingerprint: device.certificateFingerprint.isEmpty
+                        fingerprint: (device.certificateFingerprint ?? "").isEmpty
                             ? (device.https?.certificateFingerprint ?? "")
-                            : device.certificateFingerprint
+                            : (device.certificateFingerprint ?? "")
                     ),
                     warning: !device.preferredAppBaseUrl.lowercased().hasPrefix("https://")
                 )
@@ -336,6 +474,11 @@ private struct ServerPanel: View {
                             body: securityBody(baseUrl: server.baseUrl, fingerprint: server.certificateFingerprint),
                             warning: !server.baseUrl.lowercased().hasPrefix("https://")
                         )
+                        if let expiry = tokenExpiryBody(server.tokenExpiresAt) {
+                            Text(expiry)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                     Button(role: .destructive, action: { onRemove(server.serverId) }) {
@@ -380,6 +523,12 @@ private struct BrowserPanel: View {
     let onClearSelection: () -> Void
     let onDownloadSelected: () -> Void
     let onDownloadZip: () -> Void
+    let onSaveSelectedAs: () -> Void
+    let onUpload: () -> Void
+    let onDeleteSelected: () -> Void
+    let onRename: (FileItem) -> Void
+    let onDelete: (FileItem) -> Void
+    let isPreparingExport: Bool
     let onSortName: () -> Void
     let onSortModified: () -> Void
     let onSortSize: () -> Void
@@ -423,13 +572,30 @@ private struct BrowserPanel: View {
                 onToggleSortDirection: onToggleSortDirection
             )
 
+            HStack {
+                Button(action: onUpload) {
+                    Label("上传文件", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!state.canMutateCurrentFolder || state.isLoading)
+
+                if state.currentRootId != nil && !state.canMutateCurrentFolder {
+                    Text("当前客户端或共享目录为只读")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if state.selectedServerId != nil {
                 SelectionPanel(
                     state: state,
                     onSelectAll: onSelectAll,
                     onClearSelection: onClearSelection,
                     onDownloadSelected: onDownloadSelected,
-                    onDownloadZip: onDownloadZip
+                    onDownloadZip: onDownloadZip,
+                    onSaveSelectedAs: onSaveSelectedAs,
+                    onDeleteSelected: onDeleteSelected,
+                    isPreparingExport: isPreparingExport
                 )
             }
 
@@ -454,6 +620,10 @@ private struct BrowserPanel: View {
                         onOpenFolder: { onOpenFolder(item) },
                         onPreview: { onPreview(item) },
                         onDownload: { onDownload(item) },
+                        canPreview: state.previewableFileKeys.contains(fileKey(item)),
+                        canMutate: state.canMutateCurrentFolder && item.path != "/",
+                        onRename: { onRename(item) },
+                        onDelete: { onDelete(item) },
                         onToggleSelection: { onToggleSelection(item) }
                     )
                     Divider()
@@ -503,6 +673,9 @@ private struct SelectionPanel: View {
     let onClearSelection: () -> Void
     let onDownloadSelected: () -> Void
     let onDownloadZip: () -> Void
+    let onSaveSelectedAs: () -> Void
+    let onDeleteSelected: () -> Void
+    let isPreparingExport: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -510,7 +683,7 @@ private struct SelectionPanel: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 8) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], alignment: .leading, spacing: 8) {
                 Button("全选", action: onSelectAll)
                     .buttonStyle(.bordered)
                     .disabled(state.files.isEmpty)
@@ -523,6 +696,17 @@ private struct SelectionPanel: View {
                 Button("打包 ZIP", action: onDownloadZip)
                     .buttonStyle(.borderedProminent)
                     .disabled(state.selectedItems.isEmpty || state.isLoading)
+                Button("批量另存为", action: onSaveSelectedAs)
+                    .buttonStyle(.bordered)
+                    .disabled(state.selectedFiles.isEmpty || state.isLoading || isPreparingExport)
+                Button("删除所选", role: .destructive, action: onDeleteSelected)
+                    .buttonStyle(.bordered)
+                    .disabled(
+                        state.selectedItems.isEmpty ||
+                        !state.canMutateCurrentFolder ||
+                        state.selectedItems.contains(where: { $0.path == "/" }) ||
+                        state.isLoading
+                    )
             }
             .font(.caption)
         }
@@ -552,6 +736,10 @@ private struct FileRow: View {
     let onOpenFolder: () -> Void
     let onPreview: () -> Void
     let onDownload: () -> Void
+    let canPreview: Bool
+    let canMutate: Bool
+    let onRename: () -> Void
+    let onDelete: () -> Void
     let onToggleSelection: () -> Void
 
     var body: some View {
@@ -566,29 +754,57 @@ private struct FileRow: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name)
-                    .lineLimit(1)
-                Text(item.type == "folder" ? item.path : "\(formatBytes(item.size)) · \(item.path)")
+                    .lineLimit(2)
+                Text(metadata)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(canPreview ? .teal : .secondary)
                     .lineLimit(1)
             }
 
             Spacer()
 
-            if item.type == "folder" {
-                Button(action: onOpenFolder) {
-                    Image(systemName: "chevron.right")
+            Menu {
+                if item.type == "folder" {
+                    Button(action: onOpenFolder) {
+                        Label("打开", systemImage: "folder")
+                    }
+                } else {
+                    Button(action: onPreview) {
+                        Label("预览", systemImage: "eye")
+                    }
+                        .disabled(!canPreview)
+                    Button(action: onDownload) {
+                        Label("下载", systemImage: "arrow.down.circle")
+                    }
                 }
-            } else {
-                HStack(spacing: 6) {
-                    Button("预览", action: onPreview)
-                        .buttonStyle(.bordered)
-                    Button("下载", action: onDownload)
-                        .buttonStyle(.borderedProminent)
+                Divider()
+                Button(action: onRename) {
+                    Label("重命名", systemImage: "pencil")
                 }
+                    .disabled(!canMutate)
+                Button(role: .destructive, action: onDelete) {
+                    Label("删除", systemImage: "trash")
+                }
+                    .disabled(!canMutate)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
             }
         }
         .padding(.vertical, 9)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if item.type == "folder" {
+                onOpenFolder()
+            } else if canPreview {
+                onPreview()
+            }
+        }
+    }
+
+    private var metadata: String {
+        let base = item.type == "folder" ? item.path : "\(formatBytes(item.size)) · \(item.path)"
+        return canPreview ? "\(base) · 可预览" : base
     }
 }
 
@@ -639,6 +855,8 @@ private struct DownloadPanel: View {
     let onRetry: (String) -> Void
     let onDismiss: (String) -> Void
     let onClearHistory: () -> Void
+    @State private var localDocument: LocalDocument?
+    @State private var exportBatch: ExportBatch?
 
     var body: some View {
         SectionCard(title: "下载") {
@@ -669,6 +887,10 @@ private struct DownloadPanel: View {
                         if task.canRetry {
                             Button("重试") { onRetry(task.id) }
                         }
+                        if let url = localFileURL(task.localPath) {
+                            Button("打开") { localDocument = LocalDocument(url: url) }
+                            Button("导出") { exportBatch = ExportBatch(urls: [url]) }
+                        }
                         Button("移除") { onDismiss(task.id) }
                             .disabled(task.status.name == "Running")
                     }
@@ -689,17 +911,34 @@ private struct DownloadPanel: View {
                         .font(.caption)
                 }
                 ForEach(Array(state.downloadHistory.prefix(6)), id: \.id) { item in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title)
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Text("\(item.summary) · \(formatBytes(item.size))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Text("\(item.summary) · \(formatBytes(item.size))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if let url = localFileURL(item.localPath) {
+                            Menu {
+                                Button("打开") { localDocument = LocalDocument(url: url) }
+                                Button("导出") { exportBatch = ExportBatch(urls: [url]) }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                        }
                     }
                 }
             }
+        }
+        .sheet(item: $localDocument) { document in
+            QuickLookPreview(url: document.url)
+        }
+        .sheet(item: $exportBatch) { batch in
+            DocumentExporter(urls: batch.urls)
         }
     }
 }
@@ -725,19 +964,9 @@ private struct PreviewSheet: View {
                     VideoPlayer(player: player)
                         .frame(minHeight: preview.kind.name == "Audio" ? 120 : 320)
                         .onAppear { player.play() }
-                } else if preview.kind.name == "Pdf" || preview.kind.name == "Office" {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(preview.kind.name == "Pdf" ? "PDF 可通过系统预览打开。" : "Office 文件可通过系统应用预览。")
-                            .font(.subheadline)
-                        Text(formatBytes(preview.size))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if let url = URL(string: preview.streamUrl) {
-                            Link("打开流式地址", destination: url)
-                                .font(.caption)
-                        }
-                    }
-                    .padding()
+                } else if preview.kind.name == "Pdf" || preview.kind.name == "Office" ||
+                            (preview.kind.name == "Image" && !preview.streamUrl.isEmpty) {
+                    AuthenticatedDocumentPreview(preview: preview)
                 } else {
                     ScrollView {
                         Text(preview.text)
@@ -756,6 +985,194 @@ private struct PreviewSheet: View {
                 }
             }
         }
+    }
+}
+
+private struct AuthenticatedDocumentPreview: View {
+    let preview: PreviewContent
+    @State private var localURL: URL?
+    @State private var temporaryDirectory: URL?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Group {
+            if let localURL {
+                QuickLookPreview(url: localURL)
+            } else if let errorMessage {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title)
+                        .foregroundStyle(.orange)
+                    Text("无法预览文件")
+                        .font(.headline)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+            } else {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在安全下载预览文件")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: preview.streamUrl) {
+            do {
+                guard let remoteURL = URL(string: preview.streamUrl) else {
+                    throw mobileError("预览地址无效")
+                }
+                let directory = try makeCleanTemporaryDirectory(name: "LanFileServerPreview-\(UUID().uuidString)")
+                let downloader = PinnedDocumentDownloader(
+                    bearerToken: preview.bearerToken,
+                    certificateFingerprint: preview.certificateFingerprint
+                )
+                let downloaded = try await downloader.download(
+                    remoteURL: remoteURL,
+                    fileName: preview.fileName,
+                    destinationDirectory: directory
+                )
+                temporaryDirectory = directory
+                localURL = downloaded
+            } catch is CancellationError {
+                return
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+        .onDisappear {
+            if let temporaryDirectory {
+                try? FileManager.default.removeItem(at: temporaryDirectory)
+            }
+        }
+    }
+}
+
+private struct QuickLookPreview: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(url: url)
+    }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {
+    }
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        private let url: NSURL
+
+        init(url: URL) {
+            self.url = url as NSURL
+        }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            1
+        }
+
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+            url
+        }
+    }
+}
+
+private struct DocumentExporter: UIViewControllerRepresentable {
+    let urls: [URL]
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        UIDocumentPickerViewController(forExporting: urls, asCopy: true)
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {
+    }
+}
+
+private struct LocalDocument: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct ExportBatch: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+}
+
+private final class PinnedDocumentDownloader: NSObject, URLSessionDelegate {
+    private let bearerToken: String
+    private let expectedFingerprint: String
+
+    init(bearerToken: String, certificateFingerprint: String) {
+        self.bearerToken = bearerToken
+        self.expectedFingerprint = normalizeFingerprint(certificateFingerprint)
+    }
+
+    func download(remoteURL: URL, fileName: String, destinationDirectory: URL) async throws -> URL {
+        var request = URLRequest(url: remoteURL)
+        if !bearerToken.isEmpty {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (temporaryURL, response) = try await session.download(for: request)
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200..<300).contains(httpResponse.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw mobileError(status == 401 ? "服务器授权已失效，请重新配对" : "文件下载失败（HTTP \(status)）")
+        }
+
+        try FileManager.default.createDirectory(
+            at: destinationDirectory,
+            withIntermediateDirectories: true,
+            attributes: nil
+        )
+        let destination = uniqueDestination(
+            directory: destinationDirectory,
+            fileName: safeFileName(fileName)
+        )
+        try FileManager.default.moveItem(at: temporaryURL, to: destination)
+        return destination
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        guard !expectedFingerprint.isEmpty else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if SecTrustEvaluateWithError(trust, nil) {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        guard let certificate = SecTrustGetCertificateAtIndex(trust, 0) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let data = SecCertificateCopyData(certificate) as Data
+        let actualFingerprint = SHA256.hash(data: data)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        guard actualFingerprint == expectedFingerprint else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
     }
 }
 
@@ -781,6 +1198,103 @@ private struct SectionCard<Content: View>: View {
     }
 }
 
+private func loadUploadFile(_ url: URL) throws -> UploadFile {
+    let hasAccess = url.startAccessingSecurityScopedResource()
+    defer {
+        if hasAccess {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    let uploadDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("LanFileServerUploads", isDirectory: true)
+    try FileManager.default.createDirectory(
+        at: uploadDirectory,
+        withIntermediateDirectories: true,
+        attributes: nil
+    )
+    let stagedURL = uploadDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeFileName(url.lastPathComponent))")
+    do {
+        try FileManager.default.copyItem(at: url, to: stagedURL)
+    } catch {
+        try? FileManager.default.removeItem(at: stagedURL)
+        throw error
+    }
+    let attributes = try FileManager.default.attributesOfItem(atPath: stagedURL.path)
+    let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+    let contentType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+        ?? "application/octet-stream"
+    return UploadFile(
+        name: url.lastPathComponent,
+        localPath: stagedURL.path,
+        size: size,
+        contentType: contentType
+    )
+}
+
+private func streamURL(server: PairedServer, item: FileItem) throws -> URL {
+    var components = URLComponents(string: server.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+    components?.path = "/api/stream"
+    components?.queryItems = [
+        URLQueryItem(name: "rootId", value: item.rootId),
+        URLQueryItem(name: "path", value: item.path)
+    ]
+    guard let url = components?.url else {
+        throw mobileError("无法生成文件下载地址")
+    }
+    return url
+}
+
+private func makeCleanTemporaryDirectory(name: String) throws -> URL {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+    if FileManager.default.fileExists(atPath: directory.path) {
+        try FileManager.default.removeItem(at: directory)
+    }
+    try FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: true,
+        attributes: nil
+    )
+    return directory
+}
+
+private func uniqueDestination(directory: URL, fileName: String) -> URL {
+    let manager = FileManager.default
+    let base = (fileName as NSString).deletingPathExtension
+    let extensionName = (fileName as NSString).pathExtension
+    var destination = directory.appendingPathComponent(fileName)
+    var index = 1
+    while manager.fileExists(atPath: destination.path) {
+        let nextName = extensionName.isEmpty ? "\(base)-\(index)" : "\(base)-\(index).\(extensionName)"
+        destination = directory.appendingPathComponent(nextName)
+        index += 1
+    }
+    return destination
+}
+
+private func safeFileName(_ value: String) -> String {
+    let invalid = CharacterSet(charactersIn: "\\/:*?\"<>|")
+    let cleaned = value.components(separatedBy: invalid).joined(separator: "-")
+    return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "download.bin" : cleaned
+}
+
+private func normalizeFingerprint(_ value: String) -> String {
+    value
+        .replacingOccurrences(of: ":", with: "")
+        .replacingOccurrences(of: " ", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+}
+
+private func localFileURL(_ path: String?) -> URL? {
+    guard let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
+    return URL(fileURLWithPath: path)
+}
+
+private func mobileError(_ message: String) -> NSError {
+    NSError(domain: "LanFileServer.Mobile", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
 private func formatBytes(_ size: Int64) -> String {
     if size < 1024 { return "\(size) B" }
     let kb = Double(size) / 1024.0
@@ -801,7 +1315,7 @@ private func securityBody(baseUrl: String, fingerprint: String) -> String {
         return "\(trimmedBaseUrl)\n证书 SHA-256：\(fingerprintText)"
     }
     if trimmedBaseUrl.lowercased().hasPrefix("https://") {
-        return "\(trimmedBaseUrl)\n未收到证书指纹，无法做服务器身份校验。"
+        return "\(trimmedBaseUrl)\n使用系统证书链与域名校验；不会回退到 HTTP。"
     }
     if trimmedBaseUrl.lowercased().hasPrefix("http://") {
         return "\(trimmedBaseUrl)\nHTTP 是明文访问，局域网内可能被嗅探；建议修复 HTTPS 端口或证书后重新检测。"
@@ -810,6 +1324,12 @@ private func securityBody(baseUrl: String, fingerprint: String) -> String {
         return "\(trimmedBaseUrl)\n未知协议，请确认服务器地址是否正确。"
     }
     return "尚未收到服务器访问地址。"
+}
+
+private func tokenExpiryBody(_ expiresAt: String) -> String? {
+    let value = expiresAt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard value.count >= 10 else { return nil }
+    return "访问凭据签发时有效至 \(value.prefix(10))；实际状态以服务器授权为准。"
 }
 
 private func shortFingerprint(_ fingerprint: String) -> String {

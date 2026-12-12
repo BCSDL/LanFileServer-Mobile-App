@@ -2,17 +2,75 @@
 
 Kotlin Multiplatform native client for LanFileServer.
 
-## Current Features
+The [HarmonyOS ARM64 client](harmonyApp/README.md) uses ArkUI and a native Kotlin protocol library.
+It is currently a read-only preview build, with separate build and device-signing steps.
 
-- Pair with the Windows/LAN server by QR code or pairing code.
+## Android 传输队列与文件夹上传
+
+Android 1.6.0 配合服务端 2.0.0-preview.8：队列中的编号就是电脑管理页「传输监控」里的编号。可按编号片段或文件名搜索。暂停、重试、断线续传沿用原编号；重新新建任务会获得新编号。手机记录尝试次数、最近异常和完成时间，最近 500 个已完成任务可回看。点击「查询电脑端记录」可对照服务器实际收发的字节和近期事件。本机无法联网时仍能看手机记录，结果回报失败不影响文件，下次手动查询可补报。
+
+电脑「已发送」和手机「已保存」是两次不同的确认。下载缓存校验、分块上传、ZIP 下载沿用原规则；ZIP 中断后整包重下，不把上一次包的字节叠加。空目录创建不产生文件传输记录。
+
+从 1.5.0 起，Android 以 Android Keystore 中的 AES-GCM 密钥加密本机配对记录，密文不参加备份。同机覆盖升级会先验证加密副本，再清掉旧设置中的配对列表；普通设置、传输任务不含长期令牌。历史 HTTP 配对不再连接，需要重新扫码；已保存的 HTTPS 配对不用重新批准。清除应用数据或换机后须重新配对。旧版本已生成的系统备份无法由新 APK 远程擦除；凭据曾离开受控设备的，应在管理页撤销旧授权。
+
+长期配对、审批、目录、预览、上传、下载和事件均使用 HTTPS，不回退明文。自签名用配对二维码核对证书；正式域名用系统信任链。手动输入 IP 不带端口时默认 5443；显式 HTTPS 域名 URL 不带端口时默认 443。给客户的临时分享继续在系统浏览器通过局域网 HTTP 打开。服务端建议升级至 2.0.0-preview.7，让旧客户端也不能用明文提交配对或访问授权接口。
+
+### 队列检查点基准（2026-12-11）
+
+华为 LYA-AL10，独立 Debug 包。1 个模拟大文件与 1,000 个待传小文件入队；预热 5 次，连续保存 64 个不同的 4 MiB 检查点，最后重新打开队列确认偏移。记录每次同步更新的单调时钟耗时，以及 Android 测试进程 /proc/self/io 的 write_bytes 差值（不是闪存硬件写入量）。不传真实文件，不测网络吞吐或 UI 掉帧。
+
+| 同机实现 | 中位数 | P95 | 最大值 | 64 次累计进程写入 |
+| --- | ---: | ---: | ---: | ---: |
+| 旧版 AtomicFile 整表 JSON | 5.49 ms | 8.28 ms | 8.69 ms | 10,780,672 B |
+| SQLite 单项更新，首次复测 | 0.51 ms | 0.68 ms | 2.95 ms | 868,352 B |
+| SQLite 单项更新，最终独立包复测 | 0.52 ms | 1.97 ms | 4.90 ms | 868,352 B |
+
+用下方独立包测试命令复测，输出中的 medianUs、p95Us、maxUs 单位是微秒。设备负载会影响耗时。旧版可用本轮修改前的移动开发包与相同 benchmark 方法对照；不要用正式配对设备的数据构建基准。
+
+从 1.4.0 开始，在“传输队列”选择上传或下载，再选择状态。点“批量操作”可看到这次实际可以暂停、继续或重试的数量。例如只需重试失败的上传时，选择“上传”和“失败”再点“重试失败项”。“清除已完成”也遵循当前筛选，只移除记录，不删除文件。这些操作只影响本手机，不影响其他客户端。
+
+维护者可用 `gradlew.bat -PisolatedQueueCheck=true :androidApp:assembleDebug :androidApp:assembleDebugAndroidTest` 构建包名带 `.queuecheck` 的独立真机回归包及测试 APK。两者仅装在获准的测试设备，用 `adb shell am instrument -w com.jetbrains.kmpapp.queuecheck.test/com.jetbrains.kmpapp.downloads.QueueCheckRunner` 执行，输出应为 PASS，再卸载这两个测试包。测试使用生成的数据，不读取手机文件。
+
+更新服务端至 2.0.0-preview.5 后，在可写共享目录点“上传文件夹”，用系统选择器选定源目录。它会保留顶层目录、嵌套结构和空目录；仅处理选中的文档树。每批最多 2000 个子项目、64 层，超出请分别选择较小的目录。不能读取、不支持的文件名、目录循环或同一目录下大小写冲突时，扫描会停止，不提交半份列表。
+
+右上角“传输队列”可选择 1 至 4 个并发任务，默认 2；上传和下载各自共享本机一个带宽预算，默认不限速，可选 256 KiB/s 至 50 MiB/s。设置自动保存。调低并发不会中断已开始的任务；调低带宽对后续数据块生效。哈希、磁盘操作、通知和协议头不计入限速。
+
+可单独暂停或继续其中一个文件。服务器空间不足时释放空间再点重试。同名目录合并，同名文件不覆盖。不支持新目录接口的服务器仍可使用单文件上传（需要 2.0.0-preview.4）。后台通知与打开队列的行为不变。
+
+## Android 上传与传输队列（1.2.0）
+
+先将 Windows 或跨平台服务端升级到 2.0.0-preview.4，再安装 APK。进入可写的共享目录，点“上传文件”选择一个或多个文件。右上角“传输队列”合并展示上传与下载，可暂停、继续、取消或重试。队列按顺序执行，网络错误最多自动重试三次；通知权限关闭时仍可在应用内查看。只读权限不允许上传。
+
+上传前先在手机本地顺序读取文件计算 SHA-256，未预先复制整份文件。接下来按最多 4 MiB 一块上传。恢复时向服务端重新确认偏移，不会把半个文件展示在目录中。校验需要时间，特别是大文件和云端文档。请保留源文件及系统选择器读取授权；提供方不支持持久授权、文件移动或内容变化时，取消原任务后重新选择。若目标同名，请先重命名，分块上传不覆盖已有文件。旧服务器不支持此上传协议，应用不会自动回退成可能覆盖文件的旧上传。
+
+状态记录位于应用私有 noBackupFilesDir/transfers，恢复使用当前配对；不会持久化第二份配对令牌。主动取消会尝试清理服务端片段，取消无法撤销已经成功提交的文件。断网时残留任务由服务端按 24 小时未活动规则清理，清理后继续会重新上传。
+
+## Android 下载队列（1.1.0）
+
+在文件菜单下载，或多选后选择普通下载、另存为目录或 ZIP。点右上角“下载队列”管理任务。普通多选按顺序逐个下载，文件夹需要 ZIP。动态 ZIP 没有固定字节版本，暂停后继续会重新打包。
+
+默认保存到 Download/LanFileServer，另存为由系统选择器指定。先下载到应用私有目录，再复制到目标位置，请预留约两份文件的空间。取消会清理缓存片段；清除已完成记录不会删除已保存的文件。系统选择器预建的空文档可能需要自行清理。
+
+断网后最多自动重试三次，仍失败可手动重试。后台被系统中断后 WorkManager 可重新调度，手动强行停止后需重新打开应用。若关闭了通知权限，请在应用内查看。重新打开应用后仍需原配对及目录读取权限。普通文件仅在服务端提供相同的版本标识和正确的字节范围时续传。传输代码和测试分别位于 androidApp 的 main 与 test 下的 downloads 目录。
+
+## Android and iOS Features
+
+- Pair with desktop or portable LanFileServer by QR code or pairing code.
+- Support LAN six-digit pairing codes and case-sensitive high-entropy public pairing codes.
+- Pin self-signed LAN certificates, while public CA and reverse-proxy deployments use the system certificate chain without HTTP downgrade.
+- React to token revocation, expiry, and client or shared-root permission changes.
 - Poll pairing approval automatically after submitting a pairing request.
 - Auto-refresh the current file list so server-side folder and file changes appear in the app.
 - Browse shared roots and folders.
-- Preview supported image and text files online through `/api/view`.
+- Sort directory entries by name, modified time, size, or type in ascending or descending order.
+- Use `/api/preview/text` for text and `/api/thumbnail` for images. When thumbnails are unavailable, request the original only for explicit system preview.
 - Show lightweight thumbnails or text snippets for previewable files.
+- Stream uploads from the Android or iOS system file picker without loading the whole file into memory.
+- Rename files and folders, or delete one/many selected entries with confirmation.
 - Download files to an easy-to-find default location.
-- Save a single file or selected files to a user-chosen folder on Android.
+- Save or export single and selected files to a user-chosen location on Android and iOS.
 - Batch select, batch download, and batch save files.
+- Preview authenticated PDF and Office files through Android system viewers or iOS Quick Look.
 - Light, dark, and system theme modes.
 
 ## Build
@@ -26,3 +84,7 @@ The debug APK is generated at:
 ```text
 androidApp\build\outputs\apk\debug\androidApp-debug.apk
 ```
+
+Run `LanFileServer-Mobile.Package.cmd` to create the signed release APK and clean development package under `dist/`.
+
+Release history and server compatibility notes are maintained in [CHANGELOG.md](CHANGELOG.md).
