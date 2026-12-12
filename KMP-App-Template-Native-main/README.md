@@ -1,6 +1,6 @@
 # LanFileServer Mobile
 
-Kotlin Multiplatform native client for LanFileServer.
+Kotlin Multiplatform native client for [LanFileServer](https://github.com/BCSDL/LanFileServer). [Download the Windows server](https://github.com/BCSDL/LanFileServer/releases).
 
 The [HarmonyOS ARM64 client](harmonyApp/README.md) uses ArkUI and a native Kotlin protocol library.
 It is currently a read-only preview build, with separate build and device-signing steps.
