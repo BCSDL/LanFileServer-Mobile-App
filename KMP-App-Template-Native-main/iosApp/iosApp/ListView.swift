@@ -391,7 +391,7 @@ private struct PairingPanel: View {
                     title: device.preferredAppBaseUrl.lowercased().hasPrefix("https://")
                         ? "HTTPS 身份校验已准备"
                         : "当前可能使用 HTTP 明文访问",
-                    body: securityBody(
+                    message: securityBody(
                         baseUrl: device.preferredAppBaseUrl.isEmpty
                             ? (device.http?.baseUrl ?? "")
                             : device.preferredAppBaseUrl,
@@ -471,7 +471,7 @@ private struct ServerPanel: View {
                             .foregroundStyle(.secondary)
                         SecurityNotice(
                             title: server.baseUrl.lowercased().hasPrefix("https://") ? "HTTPS 访问" : "HTTP 明文访问",
-                            body: securityBody(baseUrl: server.baseUrl, fingerprint: server.certificateFingerprint),
+                            message: securityBody(baseUrl: server.baseUrl, fingerprint: server.certificateFingerprint),
                             warning: !server.baseUrl.lowercased().hasPrefix("https://")
                         )
                         if let expiry = tokenExpiryBody(server.tokenExpiresAt) {
@@ -492,7 +492,7 @@ private struct ServerPanel: View {
 
 private struct SecurityNotice: View {
     let title: String
-    let body: String
+    let message: String
     let warning: Bool
 
     var body: some View {
@@ -500,7 +500,7 @@ private struct SecurityNotice: View {
             Text(title)
                 .font(.caption)
                 .fontWeight(.semibold)
-            Text(body)
+            Text(message)
                 .font(.caption2)
                 .fixedSize(horizontal: false, vertical: true)
         }

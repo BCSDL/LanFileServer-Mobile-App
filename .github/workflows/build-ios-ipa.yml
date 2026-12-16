@@ -1,0 +1,68 @@
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  device:
+    name: Build unsigned iPhone and iPad app
+    runs-on: macos-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: KMP-App-Template-Native-main
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Release for physical devices
+        run: |
+          xcodebuild -version
+          xcodebuild build \
+            -project iosApp/iosApp.xcodeproj \
+            -scheme iosApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+
+      - name: Verify device binary and create unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/LanFileServer.app"
+          plist="$app/Info.plist"
+          binary="$app/$(plutil -extract CFBundleExecutable raw "$plist")"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.bcsdl.lanfileserver.mobile
+          test "$(plutil -extract DTPlatformName raw "$plist")" = iphoneos
+          test ! -e "$app/embedded.mobileprovision"
+          test ! -d "$app/_CodeSignature"
+          xcrun lipo -verify_arch arm64 "$binary"
+          xcrun vtool -show-build "$binary" | grep -E 'platform[[:space:]]+IOS$'
+          cd "$RUNNER_TEMP"
+          mkdir -p Payload
+          ditto "$app" Payload/LanFileServer.app
+          ipa=LanFileServer-iOS-unsigned.ipa
+          ditto -c -k --keepParent --norsrc Payload "$ipa"
+          unzip -tq "$ipa"
+          shasum -a 256 "$ipa" | tee "$ipa.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LanFileServer-iOS-unsigned
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/LanFileServer-iOS-unsigned.ipa
+            ${{ runner.temp }}/LanFileServer-iOS-unsigned.ipa.sha256
