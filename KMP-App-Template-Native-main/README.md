@@ -53,6 +53,14 @@ Android 1.6.0 配合服务端 2.0.0-preview.8：队列中的编号就是电脑�
 
 断网后最多自动重试三次，仍失败可手动重试。后台被系统中断后 WorkManager 可重新调度，手动强行停止后需重新打开应用。若关闭了通知权限，请在应用内查看。重新打开应用后仍需原配对及目录读取权限。普通文件仅在服务端提供相同的版本标识和正确的字节范围时续传。传输代码和测试分别位于 androidApp 的 main 与 test 下的 downloads 目录。
 
+## Windows 上获取 iPhone / iPad 测试包
+
+1. 在 [iOS unsigned IPA](https://github.com/BCSDL/LanFileServer-Mobile-App/actions/workflows/build-ios-ipa.yml) 点击 **Run workflow**，选择 `main`。需要仓库写入权限。平时推送触发的 **iOS CI** 检查的是模拟器，不能用来安装真机。
+2. 等待任务成功。Windows 上先安装并登录 GitHub CLI，然后双击本目录的 `LanFileServer-iOS.Download.cmd`，它会下载主干最新一次手动构建并核对 SHA-256，保存到 `dist\ios\运行编号\`。如果新任务失败，不会悄悄换成旧包。也可以在该次运行的 Artifacts 下载 ZIP 并解压。云端保留 7 天。
+3. 用 USB 连接自己的测试设备（iOS/iPadOS 16 或更新版本），在设备上确认信任。在 [Sidelight](https://github.com/second-light/Sidelight) 选择对应设备，拖入 `LanFileServer-iOS-unsigned.ipa`，在本机完成签名并安装。按设备提示启用开发者模式。此包未由 Apple 签名，不可直接安装。不要把 Apple 密码、验证码、证书或设备配对文件传到仓库。
+4. 手机和服务器连同一局域网。电脑管理页生成设备配对二维码，App 扫码后提交，管理员核对设备后批准。允许相机及本地网络访问，用不含隐私的测试文件验证浏览、下载和重启后免扫码。访客临时取件码用系统相机打开。
+5. 升级时沿用测试账号及相同的签名后 Bundle ID，覆盖安装后检查原配对。自动续签不会替你下载新版；新版要重新执行以上打包、下载和安装步骤。
+
 ## Android and iOS Features
 
 - Pair with desktop or portable LanFileServer by QR code or pairing code.
