@@ -20,9 +20,11 @@ import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSUserDefaults
 import platform.Foundation.NSUserDomainMask
 import platform.Foundation.NSURLAuthenticationMethodServerTrust
+import platform.Foundation.NSURLCredential
 import platform.Foundation.NSURLSessionAuthChallengeCancelAuthenticationChallenge
 import platform.Foundation.NSURLSessionAuthChallengePerformDefaultHandling
 import platform.Foundation.NSURLSessionAuthChallengeUseCredential
+import platform.Foundation.credentialForTrust
 import platform.Foundation.serverTrust
 import platform.UIKit.UIDevice
 import platform.CoreCrypto.CC_SHA256
@@ -31,7 +33,6 @@ import platform.CoreFoundation.CFDataGetBytePtr
 import platform.CoreFoundation.CFDataGetLength
 import platform.CoreFoundation.CFRelease
 import platform.Security.SecCertificateCopyData
-import platform.Security.SecTrustEvaluateWithError
 import platform.Security.SecTrustGetCertificateAtIndex
 import platform.posix.fclose
 import platform.posix.fopen
@@ -110,9 +111,10 @@ actual fun lanTransports(json: Json): (String, String?) -> HttpClient {
                     return@handleChallenge
                 }
 
-                val actualFingerprint = challenge.leafCertificateSha256()
-                if (actualFingerprint == expectedFingerprint) {
-                    completionHandler(NSURLSessionAuthChallengeUseCredential, challenge.proposedCredential)
+                // 自签名证书必须与扫码记录一致，首次连接不一定有 proposedCredential。
+                val trust = challenge.protectionSpace.serverTrust
+                if (trust != null && challenge.leafCertificateSha256() == expectedFingerprint) {
+                    completionHandler(NSURLSessionAuthChallengeUseCredential, NSURLCredential.credentialForTrust(trust))
                 } else {
                     completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, null)
                 }

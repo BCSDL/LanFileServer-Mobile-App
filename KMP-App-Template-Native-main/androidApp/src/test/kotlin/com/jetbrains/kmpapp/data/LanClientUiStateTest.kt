@@ -3,11 +3,49 @@ package com.jetbrains.kmpapp.data
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.serialization.json.Json
 
 class LanClientUiStateTest {
+    private val pairingJson = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun scanningFillsHttpsFieldsAndClearsPreviousErrorTogether() {
+        val pin = "ab".repeat(32)
+        val payload = pairingJson.decodeFromString<PairingPayload>(
+            """{"scheme":"lan-file-access","host":"192.168.0.8","port":5000,"serverId":"local",
+                "https":{"enabled":true,"port":5443,"mode":"selfsigned","baseUrl":"https://192.168.0.8:5443",
+                "certificateFingerprint":"$pin","certificateSubject":"example"},
+                "pairCode":"012345","expiresAt":2000,"serverName":"工作站"}""",
+        )
+        payload.validateForScan(1999)
+        val state = LanClientUiState(error = "previous", clientName = "test").withScannedPairing(payload)
+        assertEquals("https://192.168.0.8:5443", state.manualHost)
+        assertEquals("5443", state.manualPort)
+        assertEquals("012345", state.pairCode)
+        assertEquals("test", state.clientName)
+        assertEquals(pin, state.discoveredDevice?.certificateFingerprint)
+        assertNull(state.error)
+        assertNull(state.pendingRequestId)
+        assertThrows(IllegalArgumentException::class.java) { payload.validateForScan(2000) }
+        assertThrows(IllegalArgumentException::class.java) {
+            payload.copy(certificateFingerprint = "cd".repeat(32)).validateForScan(1999)
+        }
+    }
+
+    @Test
+    fun publicPairingUsesHttpsDefaultPortAndNeverDisplaysAnHttpFallback() {
+        val payload = PairingPayload(preferredAppBaseUrl = "https://files.example.org/lan", port = 5000)
+        val state = LanClientUiState().withScannedPairing(payload)
+        assertEquals("443", state.manualPort)
+        assertEquals(payload.preferredAppBaseUrl, state.manualHost)
+        assertThrows(IllegalArgumentException::class.java) {
+            state.withScannedPairing(payload.copy(preferredAppBaseUrl = "http://localhost:5000"))
+        }
+    }
+
     @Test
     fun imageCapabilitiesKeepLegacyAndPortableServersDistinct() {
         val legacy = Json.decodeFromString<DeviceInfo>("""{"deviceId":"legacy"}""")

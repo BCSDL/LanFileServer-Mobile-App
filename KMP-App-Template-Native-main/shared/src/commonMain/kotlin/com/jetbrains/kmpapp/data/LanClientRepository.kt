@@ -99,12 +99,17 @@ class LanClientRepository(
         return baseUrl.startsWith("https://", ignoreCase = true)
     }
 
-    /** 解析配对二维码，并提前保存二维码里携带的证书指纹。 */
+    /** 只有配对码、设备身份和证书全部通过检查后，才更新本次握手使用的指纹。 */
     fun parsePairingPayload(text: String): PairingPayload {
         val payload = json.decodePairingPayload(text)
+        payload.validateForScan(kotlin.time.Clock.System.now().toEpochMilliseconds())
         val base = LanConnectionPolicy.secureBase(payload.preferredBaseUrl())
         val pin = payload.bestCertificateFingerprint()
         val known = storage.servers().filter { it.baseUrl.trimEnd('/') == base || it.serverId == payload.serverId }
+        require(known.none { it.serverId == payload.serverId && it.fingerprint.isNotBlank() &&
+            payload.fingerprint.isNotBlank() && it.fingerprint != payload.fingerprint }) {
+            "服务器指纹与已保存记录不一致，请确认是否更换过服务器后再重新配对"
+        }
         require(known.none { it.certificateFingerprint.isNotBlank() &&
             LanCertificatePins.normalizeFingerprint(it.certificateFingerprint) != LanCertificatePins.normalizeFingerprint(pin) }) {
             "设备证书已改变，请先核对设备身份并移除旧配对"
@@ -391,6 +396,31 @@ class LanClientRepository(
             .ifBlank { "LanFileServer-selected" }
     }
 
+}
+
+/** 在一次状态发布中同步地址、端口、配对码与身份信息，防止表单字段相互清空。 */
+fun LanClientUiState.withScannedPairing(payload: PairingPayload): LanClientUiState {
+    val base = LanConnectionPolicy.secureBase(payload.preferredBaseUrl())
+    return copy(
+        manualHost = base,
+        manualPort = io.ktor.http.Url(base).port.toString(),
+        pairCode = payload.pairCode,
+        discoveredDevice = DeviceInfo(
+            scheme = payload.scheme,
+            version = payload.version,
+            deviceId = payload.serverId,
+            deviceName = payload.serverName,
+            host = payload.host,
+            port = payload.port,
+            http = payload.http,
+            https = payload.https,
+            preferredAppBaseUrl = base,
+            tempShareBaseUrl = payload.tempShareBaseUrl,
+            certificateFingerprint = payload.bestCertificateFingerprint(),
+        ),
+        message = "已读取 ${payload.serverName.ifBlank { payload.serverId }} 的配对码，请核对地址后点「提交配对」",
+        error = null,
+    )
 }
 
 private fun PairingPayload.preferredBaseUrl(): String {

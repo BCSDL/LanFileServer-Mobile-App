@@ -1,7 +1,6 @@
 package com.jetbrains.kmpapp.screens
 
 import com.jetbrains.kmpapp.data.Breadcrumb
-import com.jetbrains.kmpapp.data.DeviceInfo
 import com.jetbrains.kmpapp.data.DownloadHistoryItem
 import com.jetbrains.kmpapp.data.DownloadTask
 import com.jetbrains.kmpapp.data.DownloadTaskKind
@@ -19,7 +18,9 @@ import com.jetbrains.kmpapp.data.SortDirection
 import com.jetbrains.kmpapp.data.ThemeMode
 import com.jetbrains.kmpapp.data.UploadFile
 import com.jetbrains.kmpapp.data.fileKey
+import com.jetbrains.kmpapp.data.withScannedPairing
 import com.rickclephas.kmp.nativecoroutines.NativeCoroutinesState
+import com.rickclephas.kmp.observableviewmodel.MutableStateFlow
 import com.rickclephas.kmp.observableviewmodel.ViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -27,7 +28,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -39,7 +39,8 @@ class LanFileClientViewModel(
     private val repository: LanClientRepository,
 ) : ViewModel() {
     private val actionScope = CoroutineScope(SupervisorJob())
-    private val _state = MutableStateFlow(repository.initialState())
+    // SwiftUI 的 @StateViewModel 依赖此作用域接收状态变更，包括扫码后的表单回填。
+    private val _state = MutableStateFlow(viewModelScope, repository.initialState())
     private var thumbnailJob: Job? = null
     private var pairEventsJob: Job? = null
     private var serverEventsJob: Job? = null
@@ -123,44 +124,9 @@ class LanFileClientViewModel(
     fun applyPairingPayload(text: String) {
         try {
             val payload = repository.parsePairingPayload(text)
-            val knownServer = _state.value.servers.firstOrNull { it.serverId == payload.serverId }
-            if (
-                knownServer != null &&
-                payload.fingerprint.isNotBlank() &&
-                knownServer.fingerprint.isNotBlank() &&
-                knownServer.fingerprint != payload.fingerprint
-            ) {
-                _state.update {
-                    it.copy(error = "服务器指纹与已保存记录不一致，请确认是否更换过服务器后再重新配对")
-                }
-                return
-            }
-            val preferredBaseUrl = payload.preferredAppBaseUrl
-                .ifBlank { payload.https?.baseUrl.takeIf { payload.https?.enabled == true }.orEmpty() }
-            _state.update {
-                it.copy(
-                    manualHost = preferredBaseUrl.ifBlank { payload.host },
-                    manualPort = (payload.https?.port.takeIf { preferredBaseUrl.isNotBlank() } ?: payload.port).toString(),
-                    pairCode = payload.pairCode,
-                    discoveredDevice = DeviceInfo(
-                        scheme = payload.scheme,
-                        version = payload.version,
-                        deviceId = payload.serverId,
-                        deviceName = payload.serverName,
-                        host = payload.host,
-                        port = payload.port,
-                        http = payload.http,
-                        https = payload.https,
-                        preferredAppBaseUrl = payload.preferredAppBaseUrl,
-                        tempShareBaseUrl = payload.tempShareBaseUrl,
-                        certificateFingerprint = payload.certificateFingerprint,
-                    ),
-                    message = "已读取 ${payload.serverName.ifBlank { payload.serverId }} 的配对二维码",
-                    error = null,
-                )
-            }
+            _state.update { it.withScannedPairing(payload) }
         } catch (e: Exception) {
-            _state.update { it.copy(error = e.message ?: "无法识别二维码") }
+            _state.update { it.copy(pairCode = "", discoveredDevice = null, message = "", error = e.message ?: "无法识别二维码") }
         }
     }
 

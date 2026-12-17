@@ -16,6 +16,7 @@ struct ListView: View {
         repository: KoinDependencies().lanClientRepository
     )
     @State private var showingScanner = false
+    @State private var scannedCode: String?
     @State private var showingFileImporter = false
     @State private var pendingDeleteItems: [FileItem] = []
     @State private var pendingRenameItem: FileItem?
@@ -98,10 +99,14 @@ struct ListView: View {
                 .padding()
             }
             .navigationTitle("LanFileServer")
-            .sheet(isPresented: $showingScanner) {
+            .sheet(isPresented: $showingScanner, onDismiss: {
+                guard let text = scannedCode else { return }
+                scannedCode = nil
+                viewModel.applyPairingPayload(text: text)
+            }) {
                 QRScannerView(
                     onCode: { text in
-                        viewModel.applyPairingPayload(text: text)
+                        scannedCode = text
                         showingScanner = false
                     },
                     onError: { message in
@@ -383,7 +388,7 @@ private struct PairingPanel: View {
             }
 
             if let device = state.discoveredDevice {
-                Text("\(device.deviceName) · \(device.deviceId) · \(device.host):\(device.port)")
+                Text("\(device.deviceName) · \(device.deviceId) · \(state.manualHost)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -1412,28 +1417,41 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
         do {
             let input = try AVCaptureDeviceInput(device: device)
-            if session.canAddInput(input) {
-                session.addInput(input)
+            guard session.canAddInput(input) else {
+                onError?("摄像头不可用，请检查相机权限后重试")
+                return
             }
+            session.addInput(input)
 
             let output = AVCaptureMetadataOutput()
-            if session.canAddOutput(output) {
-                session.addOutput(output)
-                output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
-                output.metadataObjectTypes = [.qr]
+            guard session.canAddOutput(output) else {
+                onError?("无法启动二维码识别，请重试")
+                return
             }
+            session.addOutput(output)
+            guard output.availableMetadataObjectTypes.contains(.qr) else {
+                onError?("当前摄像头不支持二维码识别")
+                return
+            }
+            output.setMetadataObjectsDelegate(self, queue: .main)
+            output.metadataObjectTypes = [.qr]
 
             let layer = AVCaptureVideoPreviewLayer(session: session)
             layer.videoGravity = .resizeAspectFill
             view.layer.addSublayer(layer)
             previewLayer = layer
 
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.session.startRunning()
-            }
+            sessionQueue.async { [session] in session.startRunning() }
         } catch {
             onError?("无法启动扫码：\(error.localizedDescription)")
         }
+    }
+
+    private let sessionQueue = DispatchQueue(label: "LanFileServer.QRSession", qos: .userInitiated)
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        sessionQueue.async { [session] in session.stopRunning() }
     }
 
     func metadataOutput(
@@ -1441,14 +1459,13 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !didReturnCode,
-              let metadata = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let value = metadata.stringValue else {
+        guard !didReturnCode, view.window != nil,
+              let value = metadataObjects.compactMap({ ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue })
+                .first(where: { !$0.isEmpty }) else {
             return
         }
 
         didReturnCode = true
-        session.stopRunning()
         onCode?(value)
     }
 }

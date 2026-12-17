@@ -39,6 +39,15 @@ class HarmonyProtocolTest {
         }
     }
 
+    @Test fun scanErrorsDoNotIncludeQrSecrets() {
+        for (input in listOf("WIFI:T:WPA;P:private-value;;", "https://host/share/one?key=private-value",
+            """{"pairCode":"private-value","port":[]}""")) {
+            val failure = runCatching { parseTicket(input) }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+            assertTrue(!failure.message.orEmpty().contains("private-value"))
+        }
+    }
+
     @Test fun approvalMatchesBothIds() {
         assertEquals("result", approvedToken(reply, "one", "room"))
         assertEquals("", approvedToken(reply, "two", "room"))
