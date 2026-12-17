@@ -43,6 +43,7 @@ data class PairingPayload(
     val certificateFingerprint: String? = null,
     val pairCode: String = "",
     val expiresAt: Long = 0,
+    val pairingHosts: List<String> = emptyList(),
 )
 
 @Serializable
@@ -283,6 +284,7 @@ data class LanClientUiState(
     val manualHost: String = "",
     val manualPort: String = "",
     val pairCode: String = "",
+    val scannedTicket: PairingPayload? = null,
     val discoveredDevice: DeviceInfo? = null,
     val servers: List<PairedServer> = emptyList(),
     val selectedServerId: String? = null,

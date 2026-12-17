@@ -60,11 +60,11 @@ class LanFileClientViewModel(
     }
 
     fun updateManualHost(value: String) {
-        _state.update { it.copy(manualHost = value, discoveredDevice = null, pairCode = "", error = null) }
+        _state.update { it.copy(manualHost = value, discoveredDevice = null, scannedTicket = null, pairCode = "", error = null) }
     }
 
     fun updateManualPort(value: String) {
-        _state.update { it.copy(manualPort = value.filter { char -> char.isDigit() }.take(5), discoveredDevice = null, pairCode = "", error = null) }
+        _state.update { it.copy(manualPort = value.filter { char -> char.isDigit() }.take(5), discoveredDevice = null, scannedTicket = null, pairCode = "", error = null) }
     }
 
     fun updatePairCode(value: String) {
@@ -126,7 +126,7 @@ class LanFileClientViewModel(
             val payload = repository.parsePairingPayload(text)
             _state.update { it.withScannedPairing(payload) }
         } catch (e: Exception) {
-            _state.update { it.copy(pairCode = "", discoveredDevice = null, message = "", error = e.message ?: "无法识别二维码") }
+            _state.update { it.copy(pairCode = "", scannedTicket = null, discoveredDevice = null, message = "", error = e.message ?: "无法识别二维码") }
         }
     }
 
@@ -136,20 +136,14 @@ class LanFileClientViewModel(
 
     fun checkServer() = launchAction {
         val snapshot = _state.value
-        val candidates = repository.connectionCandidates(snapshot.manualHost, snapshot.manualPort, snapshot.discoveredDevice)
-        require(candidates.isNotEmpty()) { "服务器地址不能为空" }
-        val result = firstSuccessful(candidates) { baseUrl -> repository.getDevice(baseUrl) }
-        val baseUrl = result.baseUrl
-        val device = result.value
-        val preferredBaseUrl = device.preferredAppBaseUrl
-            .ifBlank { device.https?.baseUrl.takeIf { device.https?.enabled == true }.orEmpty() }
-        val displayBaseUrl = if (baseUrl != preferredBaseUrl && baseUrl.isNotBlank()) baseUrl else preferredBaseUrl
+        val baseUrl = repository.pairingEndpoint(snapshot)
+        val device = repository.getDevice(baseUrl)
         _state.update {
+            if (it.scannedTicket != snapshot.scannedTicket || it.manualHost != snapshot.manualHost) return@update it
             it.copy(
                 discoveredDevice = device,
-                manualHost = displayBaseUrl.ifBlank { device.host.ifBlank { it.manualHost } },
-                manualPort = baseUrl.portFromBaseUrl()
-                    ?: (device.https?.port.takeIf { displayBaseUrl.isNotBlank() && repository.isHttps(displayBaseUrl) } ?: device.port).toString(),
+                manualHost = baseUrl,
+                manualPort = baseUrl.portFromBaseUrl() ?: "443",
                 message = "已连接到 ${device.deviceName.ifBlank { device.deviceId }}",
                 error = null,
             )
@@ -164,18 +158,13 @@ class LanFileClientViewModel(
         require(snapshot.pendingRequestId == null || snapshot.pendingStatus != "pending") {
             "已有待审批的配对请求，请等待 Windows 端处理或刷新审批状态"
         }
-        val candidates = repository.connectionCandidates(snapshot.manualHost, snapshot.manualPort, snapshot.discoveredDevice)
-        require(candidates.isNotEmpty()) { "服务器地址不能为空" }
-        val result = firstSuccessful(candidates) { baseUrl ->
-            repository.requestPairing(
-                baseUrl = baseUrl,
-                pairCode = pairCode,
-                clientId = snapshot.clientId,
-                clientName = snapshot.clientName,
-            )
+        val baseUrl = repository.pairingEndpoint(snapshot)
+        val current = _state.value
+        require(current.scannedTicket == snapshot.scannedTicket && current.manualHost == snapshot.manualHost &&
+            current.manualPort == snapshot.manualPort && current.pairCode == snapshot.pairCode) {
+            "配对信息已更改，请重新提交"
         }
-        val baseUrl = result.baseUrl
-        val response = result.value
+        val response = repository.requestPairing(baseUrl, pairCode, snapshot.clientId, snapshot.clientName)
         _state.update {
             it.copy(
                 pendingBaseUrl = baseUrl,
@@ -681,6 +670,9 @@ class LanFileClientViewModel(
 
         if (status.status == "approved") {
             val approvedServer = status.server ?: error("服务器信息为空")
+            snapshot.scannedTicket?.let {
+                require(it.serverId.isBlank() || approvedServer.serverId == it.serverId) { "审批设备与二维码不一致" }
+            }
             val knownServer = _state.value.servers.firstOrNull { it.serverId == approvedServer.serverId }
             if (
                 knownServer != null &&
@@ -710,6 +702,7 @@ class LanFileClientViewModel(
                     pendingRequestId = null,
                     pendingStatus = null,
                     pairCode = "",
+                    scannedTicket = null,
                     selectedFileKeys = emptySet(),
                     thumbnailPreviews = emptyMap(),
                     message = "配对成功",
@@ -1152,29 +1145,6 @@ class LanFileClientViewModel(
         return if (this == SortDirection.Asc) SortDirection.Desc else SortDirection.Asc
     }
 
-    private suspend fun <T> firstSuccessful(
-        candidates: List<String>,
-        block: suspend (String) -> T,
-    ): ConnectionResult<T> {
-        var lastError: Throwable? = null
-        candidates.forEach { baseUrl ->
-            try {
-                return ConnectionResult(baseUrl, block(baseUrl))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: LanApiException) {
-                // 服务端已经响应；切换协议重试可能重复写操作，也会掩盖真实接口错误。
-                throw e
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-
-        val tried = candidates.joinToString("、")
-        val message = lastError?.message ?: "连接失败"
-        throw IllegalStateException("无法连接服务器（已尝试：$tried）：$message")
-    }
-
     private fun String.portFromBaseUrl(): String? {
         val authority = trim()
             .substringAfter("://", "")
@@ -1211,8 +1181,4 @@ class LanFileClientViewModel(
         const val MaxDownloadHistory = 30
     }
 
-    private data class ConnectionResult<T>(
-        val baseUrl: String,
-        val value: T,
-    )
 }

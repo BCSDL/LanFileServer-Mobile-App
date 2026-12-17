@@ -42,6 +42,9 @@ class LanFileServerApi(
         return pairing(baseUrl).get("$baseUrl/api/device").checkedBody()
     }
 
+    internal suspend fun probeDevice(baseUrl: String, pin: String): DeviceInfo =
+        transport(LanConnectionPolicy.secureBase(baseUrl), pin).get("$baseUrl/api/device").checkedBody()
+
     suspend fun requestPairing(
         baseUrl: String,
         pairCode: String,

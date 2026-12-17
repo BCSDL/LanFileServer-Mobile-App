@@ -77,23 +77,6 @@ class LanClientRepository(
         return api.normalizeBaseUrl(address, port)
     }
 
-    /**
-     * 根据手动输入、二维码和服务端发现信息生成连接候选地址。
-     *
-     * 每次只尝试一个安全端点，不向备用主机重发配对码。
-     */
-    fun connectionCandidates(
-        manualHost: String,
-        manualPort: String,
-        device: DeviceInfo?,
-    ): List<String> {
-        val endpoint = if (manualHost.isNotBlank()) normalizeBaseUrl(manualHost, manualPort) else
-            device?.preferredAppBaseUrl?.takeIf { isHttps(it) }
-                ?: device?.https?.baseUrl?.takeIf { device.https.enabled && isHttps(it) }
-                ?: error("请输入 HTTPS 地址或扫描设备配对码")
-        return listOf(LanConnectionPolicy.secureBase(endpoint))
-    }
-
     /** 判断当前地址是否使用 HTTPS。 */
     fun isHttps(baseUrl: String): Boolean {
         return baseUrl.startsWith("https://", ignoreCase = true)
@@ -105,7 +88,8 @@ class LanClientRepository(
         payload.validateForScan(kotlin.time.Clock.System.now().toEpochMilliseconds())
         val base = LanConnectionPolicy.secureBase(payload.preferredBaseUrl())
         val pin = payload.bestCertificateFingerprint()
-        val known = storage.servers().filter { it.baseUrl.trimEnd('/') == base || it.serverId == payload.serverId }
+        val addresses = payload.pairingAddresses()
+        val known = storage.servers().filter { it.baseUrl.trimEnd('/') in addresses || it.serverId == payload.serverId }
         require(known.none { it.serverId == payload.serverId && it.fingerprint.isNotBlank() &&
             payload.fingerprint.isNotBlank() && it.fingerprint != payload.fingerprint }) {
             "服务器指纹与已保存记录不一致，请确认是否更换过服务器后再重新配对"
@@ -114,8 +98,21 @@ class LanClientRepository(
             LanCertificatePins.normalizeFingerprint(it.certificateFingerprint) != LanCertificatePins.normalizeFingerprint(pin) }) {
             "设备证书已改变，请先核对设备身份并移除旧配对"
         }
-        rememberCertificatePin(base, pin)
+        if (addresses.size == 1) rememberCertificatePin(base, pin)
         return payload
+    }
+
+    /** 在发送任何配对信息前验证候选地址。手动输入和旧二维码不触发多地址探测。 */
+    suspend fun pairingEndpoint(state: LanClientUiState): String {
+        val base = normalizeBaseUrl(state.manualHost, state.manualPort)
+        val ticket = state.scannedTicket ?: return base
+        ticket.validateForScan(kotlin.time.Clock.System.now().toEpochMilliseconds())
+        val addresses = ticket.pairingAddresses()
+        require(base in addresses) { "配对地址已改变，请重新扫码" }
+        if (addresses.size == 1) return base
+        val selected = api.findPairingEndpoint(ticket)
+        rememberCertificatePin(selected, ticket.bestCertificateFingerprint())
+        return selected
     }
 
     /** 只读取元数据。设备响应不能修改扫码或历史配对建立的信任。 */
@@ -405,6 +402,7 @@ fun LanClientUiState.withScannedPairing(payload: PairingPayload): LanClientUiSta
         manualHost = base,
         manualPort = io.ktor.http.Url(base).port.toString(),
         pairCode = payload.pairCode,
+        scannedTicket = payload,
         discoveredDevice = DeviceInfo(
             scheme = payload.scheme,
             version = payload.version,
@@ -423,13 +421,13 @@ fun LanClientUiState.withScannedPairing(payload: PairingPayload): LanClientUiSta
     )
 }
 
-private fun PairingPayload.preferredBaseUrl(): String {
+internal fun PairingPayload.preferredBaseUrl(): String {
     return preferredAppBaseUrl
         .ifBlank { https?.baseUrl.takeIf { https?.enabled == true }.orEmpty() }
         .ifBlank { error("此设备未提供 HTTPS 配对地址，请先启用 HTTPS") }
 }
 
-private fun PairingPayload.bestCertificateFingerprint(): String {
+internal fun PairingPayload.bestCertificateFingerprint(): String {
     return certificateFingerprint.orEmpty().ifBlank { https?.certificateFingerprint.orEmpty() }
 }
 

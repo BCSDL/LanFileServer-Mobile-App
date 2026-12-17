@@ -5,6 +5,7 @@ import io.ktor.client.engine.darwin.Darwin
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.http.ContentType
+import io.ktor.http.Url
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSLock
 import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSUserDefaults
@@ -100,12 +102,29 @@ actual fun defaultClientName(): String {
 }
 
 actual fun lanTransports(json: Json): (String, String?) -> HttpClient {
-    val client = HttpClient(Darwin) {
+    // 每个地址和预期指纹独立建会话，避免复用另一个配对或系统证书的 TLS 连接。
+    val clients = mutableMapOf<Triple<String, Int, String?>, HttpClient>()
+    val lock = NSLock()
+    return { base, fingerprint ->
+        val endpoint = Url(LanConnectionPolicy.secureBase(base))
+        val pin = fingerprint?.takeIf { it.isNotBlank() }?.let {
+            requireNotNull(LanCertificatePins.normalizeFingerprint(it)) { "配对证书指纹格式错误" }
+        }
+        val key = Triple(endpoint.host.lowercase(), endpoint.port, pin)
+        lock.lock()
+        try {
+            clients.getOrPut(key) { lanClient(json, key.first, key.second, pin) }
+        } finally {
+            lock.unlock()
+        }
+    }
+}
+
+private fun lanClient(json: Json, expectedHost: String, expectedPort: Int, expectedFingerprint: String?): HttpClient =
+    HttpClient(Darwin) {
         followRedirects = false
         engine {
             handleChallenge { _, _, challenge, completionHandler ->
-                val host = challenge.protectionSpace.host.lowercase()
-                val expectedFingerprint = LanCertificatePins.expected(host, challenge.protectionSpace.port.toInt())
                 if (expectedFingerprint == null) {
                     completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, null)
                     return@handleChallenge
@@ -113,7 +132,9 @@ actual fun lanTransports(json: Json): (String, String?) -> HttpClient {
 
                 // 自签名证书必须与扫码记录一致，首次连接不一定有 proposedCredential。
                 val trust = challenge.protectionSpace.serverTrust
-                if (trust != null && challenge.leafCertificateSha256() == expectedFingerprint) {
+                if (challenge.protectionSpace.host.lowercase() == expectedHost &&
+                    challenge.protectionSpace.port.toInt() == expectedPort &&
+                    trust != null && challenge.leafCertificateSha256() == expectedFingerprint) {
                     completionHandler(NSURLSessionAuthChallengeUseCredential, NSURLCredential.credentialForTrust(trust))
                 } else {
                     completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, null)
@@ -129,8 +150,6 @@ actual fun lanTransports(json: Json): (String, String?) -> HttpClient {
             socketTimeoutMillis = 15000
         }
     }
-    return { _, _ -> client }
-}
 
 @OptIn(ExperimentalForeignApi::class, UnsafeNumber::class, ExperimentalUnsignedTypes::class)
 private fun platform.Foundation.NSURLAuthenticationChallenge.leafCertificateSha256(): String? {

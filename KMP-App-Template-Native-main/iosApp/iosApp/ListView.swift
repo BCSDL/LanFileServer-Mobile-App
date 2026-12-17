@@ -940,11 +940,61 @@ private struct DownloadPanel: View {
             }
         }
         .sheet(item: $localDocument) { document in
-            QuickLookPreview(url: document.url)
+            PreviewFrame(title: document.url.lastPathComponent, onClose: { localDocument = nil }) {
+                QuickLookPreview(url: document.url)
+            }
         }
         .sheet(item: $exportBatch) { batch in
             DocumentExporter(urls: batch.urls)
         }
+    }
+}
+
+// 标题栏独立于 Quick Look 和播放器，不随全屏内容的工具栏一起隐藏。
+private struct PreviewFrame<Content: View>: View {
+    let title: String
+    let onClose: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: onClose) {
+                    Label("关闭", systemImage: "xmark")
+                        .font(.body.weight(.medium))
+                        .fixedSize()
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .layoutPriority(1)
+                .keyboardShortcut(.cancelAction)
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+            .background(.bar)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 20).onEnded { drag in
+                    let delta = drag.translation
+                    if delta.height >= 64 && delta.height > abs(delta.width) {
+                        onClose()
+                    }
+                }
+            )
+            .zIndex(1)
+            Divider()
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+        }
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(false)
+        .accessibilityAction(.escape, onClose)
     }
 }
 
@@ -953,7 +1003,7 @@ private struct PreviewSheet: View {
     let onClose: () -> Void
 
     var body: some View {
-        NavigationStack {
+        PreviewFrame(title: preview.fileName, onClose: onClose) {
             Group {
                 if !preview.imageBase64.isEmpty,
                    let data = Data(base64Encoded: preview.imageBase64),
@@ -969,6 +1019,7 @@ private struct PreviewSheet: View {
                     VideoPlayer(player: player)
                         .frame(minHeight: preview.kind.name == "Audio" ? 120 : 320)
                         .onAppear { player.play() }
+                        .onDisappear { player.pause() }
                 } else if preview.kind.name == "Pdf" || preview.kind.name == "Office" ||
                             (preview.kind.name == "Image" && !preview.streamUrl.isEmpty) {
                     AuthenticatedDocumentPreview(preview: preview)
@@ -980,13 +1031,6 @@ private struct PreviewSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                     }
-                }
-            }
-            .navigationTitle(preview.fileName)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭", action: onClose)
                 }
             }
         }
