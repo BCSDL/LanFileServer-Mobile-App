@@ -57,6 +57,7 @@ struct ListView: View {
 
                     BrowserPanel(
                         state: state,
+                        loadThumbnail: { item in try? await viewModel.rowThumbnail(item: item) },
                         onBack: viewModel.goBack,
                         onOpenFolder: { viewModel.openFolder(item: $0) },
                         onPreview: { viewModel.previewFile(item: $0) },
@@ -127,6 +128,7 @@ struct ListView: View {
             ) {
                 if let preview = viewModel.state.preview {
                     PreviewSheet(preview: preview, onClose: viewModel.closePreview)
+                        .preferredColorScheme(state.themeMode.colorScheme)
                 }
             }
             .fileImporter(
@@ -200,6 +202,7 @@ struct ListView: View {
                 }
             }
         }
+        .preferredColorScheme(state.themeMode.colorScheme)
     }
 
     private func prepareBatchExport(files: [FileItem], server: PairedServer) {
@@ -299,6 +302,14 @@ private struct MessageCard: View {
     }
 }
 
+private extension ThemeMode {
+    var colorScheme: ColorScheme? {
+        if self == .light { return .light }
+        if self == .dark { return .dark }
+        return nil
+    }
+}
+
 private struct ThemePanel: View {
     let state: LanClientUiState
     let onThemeChange: (ThemeMode) -> Void
@@ -312,9 +323,6 @@ private struct ThemePanel: View {
             }
             .pickerStyle(.segmented)
 
-            Text("文件列表会跟随服务器变化自动刷新。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -518,6 +526,7 @@ private struct SecurityNotice: View {
 
 private struct BrowserPanel: View {
     let state: LanClientUiState
+    let loadThumbnail: (FileItem) async -> PreviewContent?
     let onBack: () -> Void
     let onOpenFolder: (FileItem) -> Void
     let onPreview: (FileItem) -> Void
@@ -615,12 +624,12 @@ private struct BrowserPanel: View {
                 }
             }
 
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(state.files, id: \.self) { item in
                     FileRow(
                         item: item,
                         isSelected: state.selectedFileKeys.contains(fileKey(item)),
-                        thumbnail: state.thumbnailPreviews[fileKey(item)],
+                        loadThumbnail: { await loadThumbnail(item) },
                         onOpenFolder: { onOpenFolder(item) },
                         onPreview: { onPreview(item) },
                         onDownload: { onDownload(item) },
@@ -630,6 +639,7 @@ private struct BrowserPanel: View {
                         onDelete: { onDelete(item) },
                         onToggleSelection: { onToggleSelection(item) }
                     )
+                    .id([state.selectedServerId ?? "", fileKey(item), item.etag, String(item.modifiedTime), String(item.size)])
                     Divider()
                 }
             }
@@ -736,7 +746,7 @@ private struct SelectionPanel: View {
 private struct FileRow: View {
     let item: FileItem
     let isSelected: Bool
-    let thumbnail: PreviewContent?
+    let loadThumbnail: () async -> PreviewContent?
     let onOpenFolder: () -> Void
     let onPreview: () -> Void
     let onDownload: () -> Void
@@ -754,7 +764,7 @@ private struct FileRow: View {
             .buttonStyle(.plain)
             .foregroundStyle(isSelected ? .teal : .secondary)
 
-            FileThumb(item: item, thumbnail: thumbnail)
+            FileThumb(item: item, load: loadThumbnail)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name)
@@ -814,7 +824,9 @@ private struct FileRow: View {
 
 private struct FileThumb: View {
     let item: FileItem
-    let thumbnail: PreviewContent?
+    let load: () async -> PreviewContent?
+    @State private var thumbnail: UIImage?
+    @State private var kind: String?
 
     var body: some View {
         ZStack {
@@ -822,35 +834,52 @@ private struct FileThumb: View {
                 .fill(Color(.tertiarySystemBackground))
                 .frame(width: 48, height: 48)
 
-            if let image = thumbnailImage {
+            if let image = thumbnail {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
                     .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                if kind == "Video" || kind == "Audio" {
+                    Image(systemName: kind == "Video" ? "play.fill" : "music.note")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white).frame(width: 16, height: 16)
+                        .background(.black.opacity(0.68), in: Circle()).offset(x: 13, y: 13)
+                }
             } else {
-                Text(label)
-                    .font(.caption2)
-                    .fontWeight(.semibold)
+                Image(systemName: symbol)
+                    .font(.title3)
                     .foregroundStyle(.teal)
             }
         }
         .frame(width: 48, height: 48)
-    }
-
-    private var thumbnailImage: UIImage? {
-        guard let thumbnail,
-              !thumbnail.imageBase64.isEmpty,
-              let data = Data(base64Encoded: thumbnail.imageBase64) else {
-            return nil
+        .accessibilityHidden(true)
+        .task {
+            guard item.type != "folder", thumbnail == nil else { return }
+            do { try await Task.sleep(nanoseconds: 130_000_000) } catch { return }
+            guard let source = await load(), !Task.isCancelled else { return }
+            kind = source.kind.name
+            if source.kind.name == "Image", let bytes = Data(base64Encoded: source.imageBase64) {
+                thumbnail = UIImage(data: bytes)
+            } else if (kind == "Video" || kind == "Audio"), let url = URL(string: source.streamUrl),
+                      let frame = try? await MediaStream.cover(url: url, fileName: source.fileName,
+                        token: source.bearerToken, fingerprint: source.certificateFingerprint,
+                        video: source.kind.name == "Video"), !Task.isCancelled {
+                thumbnail = UIImage(cgImage: frame)
+            }
         }
-        return UIImage(data: data)
+        .onDisappear { thumbnail = nil }
     }
 
-    private var label: String {
-        if item.type == "folder" { return "DIR" }
-        if thumbnail?.kind.name == "Text" { return "TXT" }
-        return "FILE"
+    private var symbol: String {
+        if item.type == "folder" { return "folder.fill" }
+        switch kind {
+        case "Video": return "film"
+        case "Audio": return "music.note"
+        case "Text": return "doc.text"
+        case "Image": return "photo"
+        default: return "doc"
+        }
     }
 }
 
@@ -942,6 +971,7 @@ private struct DownloadPanel: View {
             PreviewFrame(title: document.url.lastPathComponent, onClose: { localDocument = nil }) {
                 QuickLookPreview(url: document.url)
             }
+            .preferredColorScheme(state.themeMode.colorScheme)
         }
         .sheet(item: $exportBatch) { batch in
             DocumentExporter(urls: batch.urls)

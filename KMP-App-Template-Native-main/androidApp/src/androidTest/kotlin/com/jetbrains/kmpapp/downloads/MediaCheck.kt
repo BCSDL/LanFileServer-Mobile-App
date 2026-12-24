@@ -10,6 +10,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.jetbrains.kmpapp.data.PreviewContent
 import com.jetbrains.kmpapp.data.PreviewKind
 import com.jetbrains.kmpapp.screens.createStreamPlayer
+import com.jetbrains.kmpapp.screens.mediaCover
+import kotlinx.coroutines.runBlocking
 import com.jetbrains.kmpapp.screens.playbackMessage
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -19,7 +21,7 @@ internal fun Instrumentation.checkMedia(pin: String): String {
     val videos = listOf("mp4", "mov", "3gp", "mkv", "webm", "avi")
     val formats = videos + listOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff")
     val results = mutableListOf<String>()
-    for (ext in formats + listOf("forbidden", "redirect", "badpin", "expired")) {
+    for (ext in formats + listOf("cover", "forbidden", "redirect", "badpin", "expired")) {
         val actual = if (ext == "expired" || ext == "badpin") "mp4" else ext
         val preview = PreviewContent(
             fileName = "样片 #1+2.$actual",
@@ -28,6 +30,15 @@ internal fun Instrumentation.checkMedia(pin: String): String {
             bearerToken = if (ext == "expired") "invalid" else "sample-only",
             certificateFingerprint = if (ext == "badpin") "0".repeat(64) else pin,
         )
+        if (ext in listOf("mp4", "mov", "mp3", "cover", "forbidden", "redirect", "badpin", "expired")) {
+            val image = runBlocking { mediaCover(preview) }
+            val expected = ext in listOf("mp4", "mov", "cover")
+            check((image != null) == expected && (image == null || maxOf(image.width, image.height) <= 192)) {
+                "Thumbnail mismatch for $ext"
+            }
+            sendStatus(1, Bundle().apply { putString("stream", "THUMB $ext PASS\n") })
+            if (ext == "cover") continue
+        }
         val first = CountDownLatch(1)
         val afterSeek = CountDownLatch(1)
         var problem: String? = null

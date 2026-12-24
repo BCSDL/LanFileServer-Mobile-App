@@ -1,6 +1,7 @@
 import AVFoundation
 import CryptoKit
 import Foundation
+import ImageIO
 import Security
 import UniformTypeIdentifiers
 
@@ -92,11 +93,14 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private var length: Int64?
     private var etag: String?
     private var failure: String?
+    private var remaining: Int64?
+    private var requestsLeft = 16
     var lastFailure: String? { queue.sync { failure } }
 
-    init(url: URL, fileName: String, token: String, fingerprint: String) throws {
+    init(url: URL, fileName: String, token: String, fingerprint: String, coverOnly: Bool = false) throws {
         guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
               !token.isEmpty else { throw MediaFailure("无效的 HTTPS 播放地址或配对信息") }
+        remaining = coverOnly ? 2 * 1024 * 1024 : nil
         let ext = (fileName as NSString).pathExtension.lowercased()
         let local = URL(string: "lanmedia://preview/item")!.appendingPathExtension(ext)
         asset = AVURLAsset(url: local)
@@ -110,7 +114,8 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForRequest = coverOnly ? 4 : 15
+        if coverOnly { config.timeoutIntervalForResource = 7 }
         let callbacks = OperationQueue()
         callbacks.maxConcurrentOperationCount = 1
         callbacks.underlyingQueue = queue
@@ -142,7 +147,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
                         shouldWaitForLoadingOfRequestedResource loading: AVAssetResourceLoadingRequest) -> Bool {
         guard let session, loading.request.url == asset.url else { return false }
         let start: Int64
-        let end: Int64?
+        var end: Int64?
         if loading.contentInformationRequest != nil {
             // 探测只需总长度、媒体类型和分段能力，不把前两个字节当成播放数据。
             start = 0
@@ -160,6 +165,18 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             end = data.requestsAllDataToEndOfResource ? nil : limit - 1
         } else { return false }
 
+        // 封面探测可能要求从当前位置一直读到 EOF；在发起请求前限制网络字节数。
+        if let budget = remaining {
+            guard budget > 0, requestsLeft > 0, start <= Int64.max - budget else {
+                loading.finishLoading(with: MediaFailure("已达到封面读取上限"))
+                return true
+            }
+            let upper = min(end ?? Int64.max, start + min(1_048_576, budget) - 1, (length ?? Int64.max) - 1)
+            guard upper >= start else { return false }
+            remaining = budget - (upper - start + 1)
+            requestsLeft -= 1
+            end = upper
+        }
         var part = request
         part.setValue("bytes=\(start)-\(end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
         if let etag { part.setValue(etag, forHTTPHeaderField: "If-Range") }
@@ -242,6 +259,50 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             read.loading.finishLoading(with: error)
         } else {
             read.loading.finishLoading()
+        }
+    }
+}
+
+/// 预览行不持久化图片或配对凭据；最多同时运行两个媒体解码器。
+private actor CoverQueue {
+    static let shared = CoverQueue()
+    private var active = 0
+
+    func run(_ work: () async throws -> CGImage?) async throws -> CGImage? {
+        while active >= 2 { try await Task.sleep(nanoseconds: 60_000_000) }
+        try Task.checkCancellation()
+        active += 1
+        defer { active -= 1 }
+        return try await work()
+    }
+}
+
+extension MediaStream {
+    static func cover(url: URL, fileName: String, token: String, fingerprint: String, video: Bool) async throws -> CGImage? {
+        try await CoverQueue.shared.run {
+            let stream = try MediaStream(url: url, fileName: fileName, token: token, fingerprint: fingerprint, coverOnly: true)
+            defer { stream.stop() }
+            return try await withTaskCancellationHandler {
+                if video {
+                    let generator = AVAssetImageGenerator(asset: stream.asset)
+                    generator.appliesPreferredTrackTransform = true
+                    generator.maximumSize = CGSize(width: 192, height: 192)
+                    return try await generator.image(at: .zero).image
+                }
+                let fields = try await stream.asset.load(.commonMetadata)
+                guard let artwork = fields.first(where: { $0.commonKey == .commonKeyArtwork }),
+                      let data = try await artwork.load(.dataValue), data.count <= 2_097_152,
+                      let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 192
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            } onCancel: {
+                stream.asset.cancelLoading()
+                stream.stop()
+            }
         }
     }
 }

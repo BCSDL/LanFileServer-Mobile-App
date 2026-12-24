@@ -302,7 +302,6 @@ data class LanClientUiState(
     val error: String? = null,
     val preview: PreviewContent? = null,
     val previewableFileKeys: Set<String> = emptySet(),
-    val thumbnailPreviews: Map<String, PreviewContent> = emptyMap(),
     val selectedFileKeys: Set<String> = emptySet(),
     val downloadQueue: List<DownloadTask> = emptyList(),
     val downloadHistory: List<DownloadHistoryItem> = emptyList(),

@@ -32,7 +32,7 @@ class LanClientRepository(
             thumbnailSupport.value[key]?.let { return@withLock it }
             val supported = try {
                 val device = api.getDevice(server.baseUrl())
-                device.deviceId != server.serverId || device.capabilities.thumbnails
+                (device.deviceId.isBlank() || device.deviceId == server.serverId) && device.capabilities.thumbnails
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -319,6 +319,15 @@ class LanClientRepository(
             bearerToken = server.token,
             certificateFingerprint = server.certificateFingerprint,
         )
+
+    /** 媒体仅构造已配对的流描述，绝不为缩略图调用整文件下载。 */
+    suspend fun rowThumbnail(server: PairedServer, item: FileItem): PreviewContent? {
+        if (item.isFolder) return null
+        return when (val kind = previewKind(item)) {
+            PreviewKind.Video, PreviewKind.Audio -> systemPreview(server, item, kind)
+            else -> thumbnail(server, item)
+        }
+    }
 
     suspend fun thumbnail(server: PairedServer, item: FileItem): PreviewContent? {
         if (!canAutoThumbnail(server, item)) return null

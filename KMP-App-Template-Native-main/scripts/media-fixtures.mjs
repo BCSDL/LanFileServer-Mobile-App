@@ -37,6 +37,12 @@ for (const [ext, mime, codec] of [
     sample(ext, mime, 'anullsrc=r=48000:cl=stereo', ['-vn', '-c:a', codec]);
 }
 
+const art = join(dir, 'with-art.mp3');
+execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-i', samples.get('mp3').path,
+    '-i', samples.get('mp4').path, '-map', '0:a:0', '-map', '1:v:0', '-frames:v', '1',
+    '-c:a', 'copy', '-c:v', 'mjpeg', '-id3v2_version', '3', '-disposition:v', 'attached_pic', art]);
+samples.set('cover', { path: art, mime: 'audio/mpeg', size: statSync(art).size });
+
 const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
     const url = new URL(req.url, 'https://localhost');
     const done = status => { res.writeHead(status); res.end(); };

@@ -109,6 +109,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -140,6 +141,7 @@ import java.io.File
 import java.net.URLConnection
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
@@ -487,11 +489,6 @@ fun LanFileClientScreen() {
                         BrowserPanel(
                             state = state,
                             onBack = viewModel::goBack,
-                            onOpenFolder = viewModel::openFolder,
-                            onPreview = viewModel::previewFile,
-                            onDownload = { download(listOf(it)) },
-                            onSaveAs = { download(listOf(it), saveAs = true) },
-                            onToggleSelection = viewModel::toggleFileSelection,
                             onSelectAll = viewModel::selectAllFiles,
                             onClearSelection = viewModel::clearSelection,
                             onDownloadSelected = { download(state.selectedFiles) },
@@ -508,11 +505,6 @@ fun LanFileClientScreen() {
                                 }
                             },
                             onDeleteSelected = { pendingDeleteItems = state.selectedItems },
-                            onRename = { item ->
-                                pendingRenameItem = item
-                                renameText = item.name
-                            },
-                            onDelete = { item -> pendingDeleteItems = listOf(item) },
                             onSortKey = viewModel::updateSortKey,
                             onToggleSortDirection = viewModel::toggleSortDirection,
                             onBreadcrumb = viewModel::goToBreadcrumb,
@@ -521,10 +513,54 @@ fun LanFileClientScreen() {
                                 .widthIn(max = contentMaxWidth),
                         )
                     }
+                    items(state.files, key = { "file:${state.selectedServerId}:${it.fileKey()}" }) { item ->
+                        val key = item.fileKey()
+                        var thumb by remember(state.selectedServerId, item) { mutableStateOf<PreviewContent?>(null) }
+                        var cover by remember(state.selectedServerId, item) { mutableStateOf<ImageBitmap?>(null) }
+                        LaunchedEffect(state.selectedServerId, item) {
+                            if (item.isFolder) return@LaunchedEffect
+                            delay(130)
+                            val result = viewModel.rowThumbnail(item) ?: return@LaunchedEffect
+                            if (result.kind == PreviewKind.Video || result.kind == PreviewKind.Audio) {
+                                thumb = PreviewContent(item.name, result.kind)
+                                cover = mediaCover(result)?.asImageBitmap()
+                            } else {
+                                thumb = result
+                            }
+                        }
+                        Box(Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp)) {
+                            FileRow(
+                                item = item,
+                                isSelected = key in state.selectedFileKeys,
+                                canPreview = key in state.previewableFileKeys,
+                                thumbnail = thumb,
+                                cover = cover,
+                                onOpenFolder = { viewModel.openFolder(item) },
+                                onPreview = { viewModel.previewFile(item) },
+                                onDownload = { download(listOf(item)) },
+                                onSaveAs = { download(listOf(item), saveAs = true) },
+                                canMutate = state.canMutateCurrentFolder && item.path != "/",
+                                onRename = {
+                                    pendingRenameItem = item
+                                    renameText = item.name
+                                },
+                                onDelete = { pendingDeleteItems = listOf(item) },
+                                onToggleSelection = { viewModel.toggleFileSelection(item) },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+internal fun usesDarkTheme(mode: ThemeMode, systemDark: Boolean) = when (mode) {
+    ThemeMode.System -> systemDark
+    ThemeMode.Light -> false
+    ThemeMode.Dark -> true
 }
 
 @Composable
@@ -532,10 +568,14 @@ private fun LanFileTheme(
     mode: ThemeMode,
     content: @Composable () -> Unit,
 ) {
-    val dark = when (mode) {
-        ThemeMode.System -> isSystemInDarkTheme()
-        ThemeMode.Light -> false
-        ThemeMode.Dark -> true
+    val dark = usesDarkTheme(mode, isSystemInDarkTheme())
+    val window = (LocalContext.current as? MainActivity)?.window
+    androidx.compose.runtime.SideEffect {
+        if (window != null) {
+            val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        }
     }
     val colorScheme = if (dark) {
         darkColorScheme(
@@ -954,11 +994,6 @@ private fun shortFingerprint(fingerprint: String): String {
 private fun BrowserPanel(
     state: LanClientUiState,
     onBack: () -> Unit,
-    onOpenFolder: (FileItem) -> Unit,
-    onPreview: (FileItem) -> Unit,
-    onDownload: (FileItem) -> Unit,
-    onSaveAs: (FileItem) -> Unit,
-    onToggleSelection: (FileItem) -> Unit,
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
     onDownloadSelected: () -> Unit,
@@ -967,8 +1002,6 @@ private fun BrowserPanel(
     onSaveSelectedZipAs: () -> Unit,
     onUpload: (Boolean) -> Unit,
     onDeleteSelected: () -> Unit,
-    onRename: (FileItem) -> Unit,
-    onDelete: (FileItem) -> Unit,
     onSortKey: (FileSortKey) -> Unit,
     onToggleSortDirection: () -> Unit,
     onBreadcrumb: (Int) -> Unit,
@@ -1133,24 +1166,6 @@ private fun BrowserPanel(
                 }
             }
 
-            state.files.forEach { item ->
-                val key = item.fileKey()
-                FileRow(
-                    item = item,
-                    isSelected = state.selectedFileKeys.contains(key),
-                    canPreview = state.previewableFileKeys.contains(key),
-                    thumbnail = state.thumbnailPreviews[key],
-                    onOpenFolder = { onOpenFolder(item) },
-                    onPreview = { onPreview(item) },
-                    onDownload = { onDownload(item) },
-                    onSaveAs = { onSaveAs(item) },
-                    canMutate = state.canMutateCurrentFolder && item.path != "/",
-                    onRename = { onRename(item) },
-                    onDelete = { onDelete(item) },
-                    onToggleSelection = { onToggleSelection(item) },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-            }
         }
     }
 }
@@ -1355,6 +1370,7 @@ private fun FileRow(
     isSelected: Boolean,
     canPreview: Boolean,
     thumbnail: PreviewContent?,
+    cover: ImageBitmap?,
     onOpenFolder: () -> Unit,
     onPreview: () -> Unit,
     onDownload: () -> Unit,
@@ -1388,6 +1404,7 @@ private fun FileRow(
         FileThumb(
             item = item,
             thumbnail = thumbnail,
+            cover = cover,
             canPreview = canPreview,
         )
 
@@ -1484,6 +1501,7 @@ private fun FileRow(
 private fun FileThumb(
     item: FileItem,
     thumbnail: PreviewContent?,
+    cover: ImageBitmap?,
     canPreview: Boolean,
 ) {
     Box(
@@ -1494,6 +1512,18 @@ private fun FileThumb(
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(8.dp)),
         contentAlignment = Alignment.Center,
     ) {
+        if (cover != null) {
+            Image(cover, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Text(
+                if (thumbnail?.kind == PreviewKind.Video) "▶" else "♫",
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(topStart = 5.dp))
+                    .padding(horizontal = 4.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+            )
+            return@Box
+        }
         if (thumbnail?.kind == PreviewKind.Image && thumbnail.imageBase64.isNotBlank()) {
             val imageBitmap = remember(thumbnail.imageBase64) {
                 val bytes = Base64.decode(thumbnail.imageBase64, Base64.DEFAULT)
@@ -1514,6 +1544,8 @@ private fun FileThumb(
             when {
                 item.isFolder -> "DIR"
                 thumbnail?.kind == PreviewKind.Text -> "TXT"
+                thumbnail?.kind == PreviewKind.Audio || thumbnail?.kind == PreviewKind.Video ->
+                    item.name.substringAfterLast('.').take(5).uppercase()
                 canPreview -> "VIEW"
                 else -> "FILE"
             },
@@ -1648,7 +1680,7 @@ private fun StreamPlayer(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    var attempt by remember(preview) { mutableStateOf(0) }
+    var attempt by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
     val result = remember(preview, attempt) { runCatching { createStreamPlayer(context, preview) } }
     val player = result.getOrNull()
     var failure by remember(result, attempt) { mutableStateOf(result.exceptionOrNull()?.let { playbackMessage(it) }) }

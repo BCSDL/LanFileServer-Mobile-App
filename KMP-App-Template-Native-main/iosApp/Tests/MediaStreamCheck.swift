@@ -16,6 +16,18 @@ struct MediaStreamCheck {
             try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
+        for ext in ["mp4", "mov", "cover", "mp3"] {
+            let image = try await MediaStream.cover(
+                url: URL(string: url + ext)!, fileName: ext == "cover" ? "sample.mp3" : "sample." + ext,
+                token: "sample-only", fingerprint: pin, video: ["mp4", "mov"].contains(ext)
+            )
+            if ext == "mp3" {
+                guard image == nil else { throw MediaFailure("Unexpected artwork") }
+            } else {
+                guard let image, max(image.width, image.height) <= 192 else { throw MediaFailure("Missing or oversized \(ext) artwork") }
+            }
+            log("THUMB PASS \(ext)")
+        }
         for ext in ["mp4", "mov", "m4a", "mp3", "wav", "flac", "aiff", "aac", "3gp", "mkv", "avi", "webm", "opus"] {
             log("DECODE START \(ext)")
             let source = try makeStream(ext)

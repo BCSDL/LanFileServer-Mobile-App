@@ -13,6 +13,7 @@ import com.jetbrains.kmpapp.data.LanClientRepository
 import com.jetbrains.kmpapp.data.LanClientUiState
 import com.jetbrains.kmpapp.data.LanConnectionPolicy
 import com.jetbrains.kmpapp.data.PairedServer
+import com.jetbrains.kmpapp.data.PreviewContent
 import com.jetbrains.kmpapp.data.ServerEvent
 import com.jetbrains.kmpapp.data.SortDirection
 import com.jetbrains.kmpapp.data.ThemeMode
@@ -31,6 +32,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -41,11 +44,10 @@ class LanFileClientViewModel(
     private val actionScope = CoroutineScope(SupervisorJob())
     // SwiftUI 的 @StateViewModel 依赖此作用域接收状态变更，包括扫码后的表单回填。
     private val _state = MutableStateFlow(viewModelScope, repository.initialState())
-    private var thumbnailJob: Job? = null
+    private val thumbnailSlots = Semaphore(3)
     private var pairEventsJob: Job? = null
     private var serverEventsJob: Job? = null
     private var downloadWorkerJob: Job? = null
-    private var thumbnailGeneration = 0
     private var downloadTaskSeed = 0
 
     @NativeCoroutinesState
@@ -89,7 +91,6 @@ class LanFileClientViewModel(
                 sortKey = sortKey,
                 sortDirection = nextDirection,
                 selectedFileKeys = emptySet(),
-                thumbnailPreviews = emptyMap(),
                 message = "",
                 error = null,
             )
@@ -113,7 +114,6 @@ class LanFileClientViewModel(
             it.copy(
                 sortDirection = nextDirection,
                 selectedFileKeys = emptySet(),
-                thumbnailPreviews = emptyMap(),
                 message = "",
                 error = null,
             )
@@ -191,7 +191,7 @@ class LanFileClientViewModel(
                 files = emptyList(),
                 breadcrumbs = rootBreadcrumbs(),
                 selectedFileKeys = emptySet(),
-                thumbnailPreviews = emptyMap(),
+                preview = null,
                 message = "",
                 error = null,
             )
@@ -211,7 +211,7 @@ class LanFileClientViewModel(
                 breadcrumbs = rootBreadcrumbs(),
                 selectedFileKeys = emptySet(),
                 previewableFileKeys = emptySet(),
-                thumbnailPreviews = emptyMap(),
+                preview = null,
                 message = "已移除服务器",
                 error = null,
             )
@@ -243,6 +243,8 @@ class LanFileClientViewModel(
                     path = item.path,
                     permission = item.permission.ifBlank { it.breadcrumbs.lastOrNull()?.permission.orEmpty() },
                 ),
+                files = emptyList(),
+                preview = null,
                 selectedFileKeys = emptySet(),
                 message = "",
                 error = null,
@@ -257,17 +259,18 @@ class LanFileClientViewModel(
         val server = snapshot.selectedServer ?: return
         val nextBreadcrumbs = snapshot.breadcrumbs.dropLast(1)
         val target = nextBreadcrumbs.last()
-        _state.update { it.copy(breadcrumbs = nextBreadcrumbs, selectedFileKeys = emptySet(), message = "", error = null) }
+        _state.update { it.copy(breadcrumbs = nextBreadcrumbs, files = emptyList(), preview = null, selectedFileKeys = emptySet(), message = "", error = null) }
         loadFiles(server, target.rootId, target.path)
     }
 
     fun goToBreadcrumb(index: Int) {
         val snapshot = _state.value
         if (index !in snapshot.breadcrumbs.indices) return
+        if (index == snapshot.breadcrumbs.lastIndex) return loadCurrentFolder()
         val server = snapshot.selectedServer ?: return
         val nextBreadcrumbs = snapshot.breadcrumbs.take(index + 1)
         val target = nextBreadcrumbs.last()
-        _state.update { it.copy(breadcrumbs = nextBreadcrumbs, selectedFileKeys = emptySet(), message = "", error = null) }
+        _state.update { it.copy(breadcrumbs = nextBreadcrumbs, files = emptyList(), preview = null, selectedFileKeys = emptySet(), message = "", error = null) }
         loadFiles(server, target.rootId, target.path)
     }
 
@@ -500,10 +503,22 @@ class LanFileClientViewModel(
         _state.update { it.copy(downloadHistory = emptyList()) }
     }
 
+    /** 只为当前目录的可见行取缩略图；媒体描述仅交给原生解码器，不进入列表或持久化缓存。 */
+    suspend fun rowThumbnail(item: FileItem): PreviewContent? {
+        val server = _state.value.selectedServer ?: return null
+        if (item.isFolder) return null
+        fun current() = _state.value.let { it.selectedServer == server && item in it.files }
+        return thumbnailSlots.withPermit {
+            if (!current()) return@withPermit null
+            repository.rowThumbnail(server, item)?.takeIf { current() }
+        }
+    }
+
     fun previewFile(item: FileItem) = launchAction(showLoading = false) {
         val server = _state.value.selectedServer ?: error("请先选择服务器")
         val preview = repository.preview(server, item)
         _state.update {
+            if (it.selectedServer != server || item !in it.files) return@update it
             it.copy(
                 preview = preview,
                 message = "",
@@ -704,7 +719,9 @@ class LanFileClientViewModel(
                     pairCode = "",
                     scannedTicket = null,
                     selectedFileKeys = emptySet(),
-                    thumbnailPreviews = emptyMap(),
+                    files = emptyList(),
+                    preview = null,
+                    previewableFileKeys = emptySet(),
                     message = "配对成功",
                     error = null,
                     breadcrumbs = rootBreadcrumbs(),
@@ -767,6 +784,7 @@ class LanFileClientViewModel(
             )
             applyFileList(
                 server = server,
+                snapshot = snapshot,
                 files = rootFiles,
                 breadcrumbs = rootBreadcrumbs() + Breadcrumb(
                     singleRoot.name,
@@ -781,6 +799,7 @@ class LanFileClientViewModel(
 
         applyFileList(
             server = server,
+            snapshot = snapshot,
             files = files,
             breadcrumbs = if (rootId == null && path == "/") rootBreadcrumbs() else null,
             showEmptyMessage = showEmptyMessage,
@@ -789,6 +808,7 @@ class LanFileClientViewModel(
 
     private fun applyFileList(
         server: PairedServer,
+        snapshot: LanClientUiState,
         files: List<FileItem>,
         breadcrumbs: List<Breadcrumb>?,
         showEmptyMessage: Boolean,
@@ -796,12 +816,16 @@ class LanFileClientViewModel(
         val fileKeys = files.map { it.fileKey() }.toSet()
         val previewableKeys = files.filter { repository.canPreview(it) }.map { it.fileKey() }.toSet()
         _state.update { current ->
+            if (current.selectedServer != server || current.breadcrumbs != snapshot.breadcrumbs ||
+                current.sortKey != snapshot.sortKey || current.sortDirection != snapshot.sortDirection) return@update current
             current.copy(
                 files = files,
                 breadcrumbs = breadcrumbs ?: current.breadcrumbs,
                 selectedFileKeys = current.selectedFileKeys.intersect(fileKeys),
                 previewableFileKeys = previewableKeys,
-                thumbnailPreviews = current.thumbnailPreviews.filterKeys { key -> fileKeys.contains(key) },
+                preview = current.preview?.takeIf { preview ->
+                    files.any { it.rootId == preview.rootId && it.path == preview.path && it in current.files }
+                },
                 message = if (showEmptyMessage) {
                     if (files.isEmpty()) "当前文件夹为空" else ""
                 } else {
@@ -809,28 +833,6 @@ class LanFileClientViewModel(
                 },
                 error = null,
             )
-        }
-        loadThumbnails(server, files)
-    }
-
-    private fun loadThumbnails(server: PairedServer, files: List<FileItem>) {
-        thumbnailJob?.cancel()
-        val generation = ++thumbnailGeneration
-        val candidates = files
-            .filter { repository.canAutoThumbnail(server, it) }
-            .take(MaxAutoPreviewCount)
-        if (candidates.isEmpty()) return
-
-        thumbnailJob = actionScope.launch {
-            candidates.forEach { item ->
-                val key = item.fileKey()
-                if (_state.value.thumbnailPreviews.containsKey(key)) return@forEach
-                val thumbnail = repository.thumbnail(server, item) ?: return@forEach
-                if (generation != thumbnailGeneration) return@launch
-                _state.update { state ->
-                    state.copy(thumbnailPreviews = state.thumbnailPreviews + (key to thumbnail))
-                }
-            }
         }
     }
 
@@ -928,7 +930,7 @@ class LanFileClientViewModel(
                     files = emptyList(),
                     selectedFileKeys = emptySet(),
                     previewableFileKeys = emptySet(),
-                    thumbnailPreviews = emptyMap(),
+                    preview = null,
                     message = "当前共享目录已被服务器移除",
                     error = null,
                 )
@@ -1106,7 +1108,6 @@ class LanFileClientViewModel(
         }
         serverEventsJob?.cancel()
         serverEventsJob = null
-        thumbnailJob?.cancel()
         _state.update { state ->
             state.copy(
                 servers = servers,
@@ -1115,7 +1116,6 @@ class LanFileClientViewModel(
                 breadcrumbs = rootBreadcrumbs(),
                 preview = null,
                 previewableFileKeys = emptySet(),
-                thumbnailPreviews = emptyMap(),
                 selectedFileKeys = emptySet(),
                 downloadQueue = state.downloadQueue.map { task ->
                     if (task.status == DownloadTaskStatus.Running || task.status == DownloadTaskStatus.Queued) {
@@ -1177,7 +1177,6 @@ class LanFileClientViewModel(
     private companion object {
         const val PairingPollMs = 30000L
         const val EventReconnectMs = 2500L
-        const val MaxAutoPreviewCount = 32
         const val MaxDownloadHistory = 30
     }
 

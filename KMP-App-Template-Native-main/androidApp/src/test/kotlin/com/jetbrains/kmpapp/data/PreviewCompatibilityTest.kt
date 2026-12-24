@@ -1,6 +1,7 @@
 package com.jetbrains.kmpapp.data
 
 import io.ktor.client.HttpClient
+import com.jetbrains.kmpapp.screens.usesDarkTheme
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -17,6 +18,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PreviewCompatibilityTest {
+    @Test
+    fun themeOverridesBothSystemAppearances() {
+        for (dark in listOf(true, false)) {
+            assertEquals(dark, usesDarkTheme(ThemeMode.System, dark))
+            assertTrue(usesDarkTheme(ThemeMode.Dark, dark))
+            assertFalse(usesDarkTheme(ThemeMode.Light, dark))
+        }
+    }
+
     private val photo = FileItem(rootId = "r", name = "a b.png", path = "/a b.png")
     private val server = PairedServer("demo", "demo", "localhost", 5443, baseUrl = "https://localhost:5443", token = "test")
 
@@ -63,6 +73,7 @@ class PreviewCompatibilityTest {
                     assertTrue(repo.canPreview(file))
                     assertFalse(repo.canAutoThumbnail(paired, file))
                     val media = repo.preview(paired, file)
+                    assertEquals(media, repo.rowThumbnail(paired, file))
                     assertEquals(kind, media.kind)
                     assertEquals(file.size, media.size)
                     assertEquals(paired.token, media.bearerToken)
@@ -99,6 +110,13 @@ class PreviewCompatibilityTest {
             val preview = repo.preview(server, photo)
             assertTrue(preview.imageBase64.isEmpty())
             assertTrue(preview.streamUrl.endsWith("/api/stream?rootId=r&path=%2Fa%20b.png"))
+            assertEquals(listOf("/api/device"), calls)
+        }
+
+    @Test
+    fun mismatchedDeviceDoesNotReceiveThumbnailRequests() =
+        withServer("""{"deviceId":"different","capabilities":{"thumbnails":true}}""", HttpStatusCode.OK) { repo, calls ->
+            assertNull(repo.rowThumbnail(server, photo))
             assertEquals(listOf("/api/device"), calls)
         }
 
