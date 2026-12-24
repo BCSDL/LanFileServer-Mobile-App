@@ -6,6 +6,7 @@ import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.SystemClock
+import androidx.core.graphics.scale
 import com.jetbrains.kmpapp.data.PreviewContent
 import com.jetbrains.kmpapp.data.PreviewKind
 import com.jetbrains.kmpapp.data.secureLanClient
@@ -62,7 +63,7 @@ private fun MediaMetadataRetriever.videoFrame(): Bitmap? {
     if (width <= 0 || height <= 0 || width.toLong() * height > 4_000_000) return null
     val frame = getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return null
     val scale = maxOf(frame.width, frame.height, EDGE)
-    return Bitmap.createScaledBitmap(frame, maxOf(1, frame.width * EDGE / scale), maxOf(1, frame.height * EDGE / scale), true)
+    return frame.scale(maxOf(1, frame.width * EDGE / scale), maxOf(1, frame.height * EDGE / scale))
 }
 
 private fun decodeCover(bytes: ByteArray): Bitmap? {

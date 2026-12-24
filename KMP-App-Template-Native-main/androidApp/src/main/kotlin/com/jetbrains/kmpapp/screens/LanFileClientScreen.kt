@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.jetbrains.kmpapp.LanFileServerApp
 import com.jetbrains.kmpapp.MainActivity
+import androidx.activity.compose.LocalActivity
 import com.jetbrains.kmpapp.downloads.DownloadQueue
 import com.jetbrains.kmpapp.downloads.QueueAction
 import com.jetbrains.kmpapp.downloads.QueueDirection
@@ -161,7 +162,7 @@ fun LanFileClientScreen() {
     val transfers by queue.tasks.collectAsStateWithLifecycle()
     val queueError by queue.error.collectAsStateWithLifecycle()
     LaunchedEffect(queueError) { queueError?.let(viewModel::reportError) }
-    val activity = context as? MainActivity
+    val activity = LocalActivity.current as? MainActivity
     var showDownloads by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(activity?.openDownloads) {
         if (activity?.openDownloads == true) {
@@ -569,7 +570,7 @@ private fun LanFileTheme(
     content: @Composable () -> Unit,
 ) {
     val dark = usesDarkTheme(mode, isSystemInDarkTheme())
-    val window = (LocalContext.current as? MainActivity)?.window
+    val window = LocalActivity.current?.window
     androidx.compose.runtime.SideEffect {
         if (window != null) {
             val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
