@@ -63,6 +63,7 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
             return res.end(JSON.stringify({id: audio ? audioId : mediaId, mode: audio ? 'audio' : 'remux'}));
         }
         const [, , , id, part] = url.pathname.split('/');
+        console.log('HLS', req.method, part);
         if (![mediaId, audioId].includes(id)) return done(404);
         if (req.method === 'DELETE') return done(204);
         if (part === 'index.m3u8') {

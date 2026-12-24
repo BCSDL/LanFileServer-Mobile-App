@@ -27,17 +27,22 @@ struct MediaStreamCheck {
             let asset = AVURLAsset(url: local)
             let item = AVPlayerItem(asset: asset)
             let player = AVPlayer(playerItem: item)
+            player.automaticallyWaitsToMinimizeStalling = false
             player.isMuted = true
             defer { player.pause() }
-            player.play()
+            let (manifest, _) = try await URLSession.shared.data(from: local)
+            guard CompatibleMedia.validManifest(manifest) else { throw MediaFailure("Local playlist failed") }
+            log("HLS playlist OK \(ext)")
+            player.playImmediately(atRate: 1)
             for _ in 0..<140 {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 if item.status == .failed { throw item.error ?? MediaFailure("HLS failed") }
-                if player.currentTime().seconds > 0.1 { break }
+                if item.status == .readyToPlay { break }
             }
-            guard player.currentTime().seconds > 0.1 else { throw MediaFailure("HLS startup timeout " + ext) }
+            log("HLS player \(item.status.rawValue) ranges=\(item.loadedTimeRanges.count) duration=\(item.duration.seconds) \(ext)")
+            guard item.status == .readyToPlay else { throw MediaFailure("HLS startup timeout " + ext) }
             let moved = await player.seek(to: CMTime(seconds: 3, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-            guard moved, player.currentTime().seconds >= 2.9 else { throw MediaFailure("HLS seek failed") }
+            guard moved, player.currentTime().seconds >= 2.9, !item.loadedTimeRanges.isEmpty else { throw MediaFailure("HLS seek failed") }
             log("HLS PASS \(ext)")
         }
         for ext in ["mp4", "mov", "cover", "mp3"] {
