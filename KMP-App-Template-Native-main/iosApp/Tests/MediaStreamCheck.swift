@@ -16,6 +16,30 @@ struct MediaStreamCheck {
             try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
+        precondition(!CompatibleMedia.validManifest(Data("#EXTM3U\nhttps://invalid.example/item.ts".utf8)))
+        for ext in ["mkv", "aiff"] {
+            let relay = try CompatibleMedia(url: URL(string: url + ext)!, token: "sample-only", fingerprint: pin)
+            defer { relay.stop() }
+            let local = try await relay.open(height: 0, force: false)
+            guard local.host == "127.0.0.1", !local.absoluteString.contains("sample-only") else {
+                throw MediaFailure("Unexpected relay URI")
+            }
+            let asset = AVURLAsset(url: local)
+            let item = AVPlayerItem(asset: asset)
+            let player = AVPlayer(playerItem: item)
+            player.isMuted = true
+            defer { player.pause() }
+            player.play()
+            for _ in 0..<140 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                if item.status == .failed { throw item.error ?? MediaFailure("HLS failed") }
+                if player.currentTime().seconds > 0.1 { break }
+            }
+            guard player.currentTime().seconds > 0.1 else { throw MediaFailure("HLS startup timeout " + ext) }
+            let moved = await player.seek(to: CMTime(seconds: 3, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            guard moved, player.currentTime().seconds >= 2.9 else { throw MediaFailure("HLS seek failed") }
+            log("HLS PASS \(ext)")
+        }
         for ext in ["mp4", "mov", "cover", "mp3"] {
             let image = try await MediaStream.cover(
                 url: URL(string: url + ext)!, fileName: ext == "cover" ? "sample.mp3" : "sample." + ext,

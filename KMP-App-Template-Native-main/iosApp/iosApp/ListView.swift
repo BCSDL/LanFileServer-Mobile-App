@@ -1388,6 +1388,12 @@ private func shortFingerprint(_ fingerprint: String) -> String {
 /// 播放器由预览页持有，列表同步和 SwiftUI 重绘不会重新创建播放会话。
 private struct MediaPreview: View {
     let preview: PreviewContent
+    @State private var strategy = 0
+    @State private var height = 0
+    @State private var relay: CompatibleMedia?
+    @State private var opening: Task<Void, Never>?
+    @State private var speed: Float = 1
+    @State private var mode = "原片"
     @State private var stream: MediaStream?
     @State private var player: AVPlayer?
     @State private var errorMessage: String?
@@ -1397,7 +1403,26 @@ private struct MediaPreview: View {
     @State private var playback: NSKeyValueObservation?
 
     var body: some View {
-        ZStack {
+        VStack(spacing: 8) {
+            Picker("播放方式", selection: $strategy) {
+                Text("自动").tag(0)
+                Text("原片").tag(1)
+                Text("兼容").tag(2)
+            }.pickerStyle(.segmented).padding(.horizontal)
+            HStack {
+                Text(mode).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if preview.kind.name == "Video" && strategy != 1 {
+                    Picker("画质", selection: $height) {
+                        Text("自动画质").tag(0)
+                        ForEach([1080, 720, 480], id: \.self) { Text("\($0)p").tag($0) }
+                    }
+                }
+                Picker("倍速", selection: $speed) {
+                    ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { Text("\($0, specifier: "%g")×").tag($0) }
+                }
+            }.padding(.horizontal)
+            ZStack {
             if let errorMessage {
                 VStack(spacing: 14) {
                     Image(systemName: "exclamationmark.triangle").font(.title)
@@ -1411,7 +1436,16 @@ private struct MediaPreview: View {
                         .offset(y: -65).allowsHitTesting(false)
                 }
                 if buffering { ProgressView().tint(.white).allowsHitTesting(false) }
+            } else {
+                ProgressView("正在准备媒体")
             }
+            }
+        }
+        .onChange(of: strategy) { _ in start() }
+        .onChange(of: height) { _ in start() }
+        .onChange(of: speed) { value in
+            player?.defaultRate = value
+            if player?.timeControlStatus == .playing { player?.rate = value }
         }
         .onAppear(perform: start)
         .onDisappear(perform: stop)
@@ -1428,13 +1462,45 @@ private struct MediaPreview: View {
     private func start() {
         stop()
         errorMessage = nil
+        if strategy == 2 || (strategy == 0 && height > 0) {
+            startCompatible(force: true)
+            return
+        }
+        mode = "原片"
         do {
             guard let url = URL(string: preview.streamUrl) else { throw MediaFailure("播放地址无效") }
             let source = try MediaStream(url: url, fileName: preview.fileName, token: preview.bearerToken,
                                          fingerprint: preview.certificateFingerprint)
-            let item = AVPlayerItem(asset: source.asset)
-            let next = AVPlayer(playerItem: item)
             stream = source
+            play(AVPlayerItem(asset: source.asset))
+        } catch { fail(error) }
+    }
+
+    private func startCompatible(force: Bool) {
+        stop()
+        mode = "兼容播放"
+        errorMessage = nil
+        opening = Task { @MainActor in
+            do {
+                try Task.checkCancellation()
+                guard let endpoint = URL(string: preview.streamUrl) else { throw MediaFailure("播放地址无效") }
+                let bridge = try CompatibleMedia(url: endpoint, token: preview.bearerToken, fingerprint: preview.certificateFingerprint)
+                relay = bridge
+                let localURL = try await bridge.open(height: height, force: force)
+                guard !Task.isCancelled, relay === bridge else { bridge.stop(); return }
+                mode = bridge.mode == "remux" ? "无损转封装" : (bridge.mode == "audio" ? "音轨转换" : "视频转码")
+                play(AVPlayerItem(url: localURL))
+            } catch {
+                if Task.isCancelled { return }
+                errorMessage = MediaFailure.describe(error)
+                stop()
+            }
+        }
+    }
+
+    private func play(_ item: AVPlayerItem) {
+            let next = AVPlayer(playerItem: item)
+            next.defaultRate = speed
             player = next
             observation = item.observe(\.status, options: [.initial, .new]) { item, _ in
                 DispatchQueue.main.async {
@@ -1454,20 +1520,24 @@ private struct MediaPreview: View {
             }
             watch(next)
             next.play()
-        } catch { fail(error) }
     }
 
     private func watch(_ current: AVPlayer) {
         watchdog?.cancel()
         buffering = true
         watchdog = Task { @MainActor in
-            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: relay == nil ? 20_000_000_000 : 55_000_000_000) } catch { return }
             guard player === current, buffering, current.timeControlStatus != .playing else { return }
             fail(URLError(.timedOut))
         }
     }
 
     private func fail(_ error: Error?) {
+        if strategy == 0, height == 0, let source = stream, source.lastFailure == nil,
+           let cause = error as NSError?, cause.domain == AVFoundationErrorDomain {
+            startCompatible(force: false)
+            return
+        }
         errorMessage = stream?.lastFailure ?? MediaFailure.describe(error ?? mobileError("播放失败"))
         stop()
     }
@@ -1484,6 +1554,10 @@ private struct MediaPreview: View {
         player = nil
         stream?.stop()
         stream = nil
+        opening?.cancel()
+        opening = nil
+        relay?.stop()
+        relay = nil
     }
 }
 

@@ -2,8 +2,179 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import ImageIO
+import Network
 import Security
 import UniformTypeIdentifiers
+
+/// AVPlayer 原生 HLS 不经过文件的 resourceLoader。仅向本机随机路径提供本会话的清单和数字分段。
+final class CompatibleMedia {
+    private let listener: NWListener
+    private let session: URLSession
+    private let endpoint: URL
+    private let token: String
+    private let route = "/" + UUID().uuidString + "/"
+    private let queue = DispatchQueue(label: "com.bcsdl.lanfileserver.hls")
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private var stopped = false
+    private var remote: URL?
+    private(set) var mode = ""
+
+    init(url: URL, token: String, fingerprint: String) throws {
+        guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
+              url.path.hasSuffix("/api/stream"), !token.isEmpty else { throw MediaFailure("配对地址无效") }
+        self.token = token
+        endpoint = url
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 55
+        session = URLSession(configuration: config, delegate: PairedFileSession(url: url, fingerprint: fingerprint),
+                             delegateQueue: nil)
+    }
+
+    private func request(_ url: URL, _ method: String) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    func open(height: Int, force: Bool, audio: Int = 0) async throws -> URL {
+        var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
+        parts.path = String(parts.path.dropLast("stream".count)) + "media/start"
+        parts.queryItems = (parts.queryItems ?? []) + [
+            URLQueryItem(name: "height", value: String(height)), URLQueryItem(name: "force", value: String(force)),
+            URLQueryItem(name: "audio", value: String(audio))
+        ]
+        guard let start = parts.url else { throw MediaFailure("兼容播放地址无效") }
+        let (data, response) = try await session.data(for: request(start, "POST"))
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            switch code {
+            case 401, 403: throw MediaFailure("配对失效或没有读取权限")
+            case 429: throw MediaFailure("服务器正在处理其他媒体，请稍后再试")
+            case 404, 503: throw MediaFailure("服务器未启用兼容播放，可下载原文件")
+            default: throw MediaFailure("服务器无法转换此媒体（\(code)）")
+            }
+        }
+        struct Info: Decodable { let id: String; let mode: String }
+        let result = try JSONDecoder().decode(Info.self, from: data)
+        guard result.id.count == 32, result.id.allSatisfy({ $0.isHexDigit }) else { throw MediaFailure("会话无效") }
+        parts.query = nil
+        parts.path = String(parts.path.dropLast(5)) + result.id
+        let resource = parts.url!
+        mode = result.mode
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                if stopped {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                remote = resource
+                var pending = true
+                listener.stateUpdateHandler = { [weak self] state in
+                    guard pending else { return }
+                    switch state {
+                    case .ready:
+                        pending = false
+                        if let self, let port = self.listener.port,
+                           let url = URL(string: "http://127.0.0.1:\(port.rawValue)\(self.route)index.m3u8") {
+                            continuation.resume(returning: url)
+                        } else { continuation.resume(throwing: CancellationError()) }
+                    case .failed, .cancelled, .waiting:
+                        pending = false
+                        continuation.resume(throwing: MediaFailure("无法启动本机播放器"))
+                    default: break
+                    }
+                }
+                listener.newConnectionHandler = { [weak self] client in
+                    guard let self, self.connections.count < 12 else { client.cancel(); return }
+                    let key = ObjectIdentifier(client)
+                    self.connections[key] = client
+                    client.start(queue: self.queue)
+                    self.receive(client, Data())
+                    self.queue.asyncAfter(deadline: .now() + 60) { [weak self, weak client] in
+                        if let client { self?.finish(client) }
+                    }
+                }
+                listener.start(queue: queue)
+            }
+        }
+    }
+
+    private func finish(_ client: NWConnection) {
+        connections.removeValue(forKey: ObjectIdentifier(client))
+        client.cancel()
+    }
+
+    private func receive(_ client: NWConnection, _ prefix: Data) {
+        client.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, done, error in
+            guard let self, let data, prefix.count + data.count < 16384, let remote = self.remote else {
+                client.cancel()
+                return
+            }
+            let bytes = prefix + data
+            let header = String(decoding: bytes, as: UTF8.self)
+            if !header.contains("\r\n\r\n") {
+                if done || error != nil { self.finish(client) } else { self.receive(client, bytes) }
+                return
+            }
+            let args = header.split(whereSeparator: \.isNewline).first?.split(separator: " ") ?? []
+            guard args.count >= 2, args[0] == "GET" || args[0] == "HEAD", args[1].hasPrefix(self.route) else {
+                self.finish(client); return
+            }
+            let part = String(args[1].dropFirst(self.route.count))
+            let playlist = part == "index.m3u8"
+            guard playlist || part.range(of: #"^[0-9]{1,7}\.ts$"#, options: .regularExpression) != nil else {
+                self.finish(client); return
+            }
+            let req = self.request(remote.appendingPathComponent(part), "GET")
+            let head = args[0] == "HEAD"
+            self.session.dataTask(with: req) { [weak self] body, response, _ in
+                guard let self else { client.cancel(); return }
+                var ok = (response as? HTTPURLResponse)?.statusCode == 200 && body != nil
+                var data = body ?? Data()
+                if playlist {
+                    // 不向系统播放器转发任意第三方 URL、密钥或嵌套播放列表。
+                    ok = ok && Self.validManifest(data)
+                }
+                if !ok { data = Data() }
+                let type = playlist ? "application/vnd.apple.mpegurl" : "video/mp2t"
+                let status = ok ? "200 OK" : "502 Bad Gateway"
+                var reply = Data("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(data.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+                if !head { reply.append(data) }
+                client.send(content: reply, completion: .contentProcessed { _ in self.finish(client) })
+            }.resume()
+        }
+    }
+
+    static func validManifest(_ bytes: Data) -> Bool {
+        guard let text = String(data: bytes, encoding: .utf8), text.hasPrefix("#EXTM3U\n") else { return false }
+        return text.split(whereSeparator: \.isNewline).allSatisfy { line in
+            line == "#EXTM3U" || line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" || line == "#EXT-X-DISCONTINUITY" ||
+            line.range(of: #"^(#EXT-X-(VERSION|TARGETDURATION|MEDIA-SEQUENCE):[0-9]+|#EXTINF:[0-9.]+,|[0-9]{1,7}\.ts)$"#,
+                       options: .regularExpression) != nil
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            guard !stopped else { return }
+            stopped = true
+            listener.cancel()
+            connections.values.forEach { $0.cancel() }
+            connections.removeAll()
+            if let remote {
+                session.dataTask(with: request(remote, "DELETE")).resume()
+                session.finishTasksAndInvalidate()
+            } else { session.invalidateAndCancel() }
+        }
+    }
+}
 
 /// 配对时有指纹就必须匹配；正式证书使用系统信任链。文件读取不跟随重定向。
 final class PairedFileSession: NSObject, URLSessionTaskDelegate {

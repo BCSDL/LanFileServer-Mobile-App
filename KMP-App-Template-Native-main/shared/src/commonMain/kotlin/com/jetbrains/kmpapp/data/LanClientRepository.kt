@@ -377,7 +377,7 @@ class LanClientRepository(
             "mp4", "m4v", "mov", "qt", "webm", "mkv", "avi", "3gp", "3gpp", "3g2",
             "mpg", "mpeg", "m2ts", "mts", "flv", "wmv", "ogv" -> PreviewKind.Video
             "mp3", "m4a", "m4b", "aac", "wav", "wave", "flac", "ogg", "oga", "opus",
-            "aif", "aiff", "aifc", "caf", "amr", "ac3", "eac3", "mka", "weba", "wma" -> PreviewKind.Audio
+            "aif", "aiff", "aifc", "caf", "amr", "ac3", "eac3", "mka", "weba", "wma", "ape" -> PreviewKind.Audio
             "doc", "docx", "xls", "xlsx", "ppt", "pptx" -> PreviewKind.Office
             "txt", "md", "json", "xml", "csv", "log", "kt", "kts", "java", "cs",
             "js", "ts", "html", "css", "py", "rs", "go", "yaml", "yml", "ini" -> PreviewKind.Text
