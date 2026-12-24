@@ -1,11 +1,10 @@
 import Foundation
 import SwiftUI
+import Combine
 import UIKit
 import AVFoundation
 import AVKit
-import CryptoKit
 import QuickLook
-import Security
 import UniformTypeIdentifiers
 import KMPObservableViewModelSwiftUI
 import Shared
@@ -1014,12 +1013,9 @@ private struct PreviewSheet: View {
                             .scaledToFit()
                             .padding()
                     }
-                } else if preview.kind.name == "Video" || preview.kind.name == "Audio",
-                          let player = streamPlayer(preview) {
-                    VideoPlayer(player: player)
-                        .frame(minHeight: preview.kind.name == "Audio" ? 120 : 320)
-                        .onAppear { player.play() }
-                        .onDisappear { player.pause() }
+                } else if preview.kind.name == "Video" || preview.kind.name == "Audio" {
+                    MediaPreview(preview: preview)
+                        .id(preview.streamUrl)
                 } else if preview.kind.name == "Pdf" || preview.kind.name == "Office" ||
                             (preview.kind.name == "Image" && !preview.streamUrl.isEmpty) {
                     AuthenticatedDocumentPreview(preview: preview)
@@ -1154,22 +1150,24 @@ private struct ExportBatch: Identifiable {
     let urls: [URL]
 }
 
-private final class PinnedDocumentDownloader: NSObject, URLSessionDelegate {
+private struct PinnedDocumentDownloader {
     private let bearerToken: String
     private let expectedFingerprint: String
 
     init(bearerToken: String, certificateFingerprint: String) {
         self.bearerToken = bearerToken
-        self.expectedFingerprint = normalizeFingerprint(certificateFingerprint)
+        self.expectedFingerprint = certificateFingerprint
     }
 
     func download(remoteURL: URL, fileName: String, destinationDirectory: URL) async throws -> URL {
+        guard remoteURL.scheme == "https" else { throw mobileError("文件读取需要 HTTPS") }
         var request = URLRequest(url: remoteURL)
         if !bearerToken.isEmpty {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
 
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        let security = PairedFileSession(url: remoteURL, fingerprint: expectedFingerprint)
+        let session = URLSession(configuration: .ephemeral, delegate: security, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (temporaryURL, response) = try await session.download(for: request)
         guard let httpResponse = response as? HTTPURLResponse,
@@ -1189,39 +1187,6 @@ private final class PinnedDocumentDownloader: NSObject, URLSessionDelegate {
         )
         try FileManager.default.moveItem(at: temporaryURL, to: destination)
         return destination
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let trust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        guard !expectedFingerprint.isEmpty else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        if SecTrustEvaluateWithError(trust, nil) {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        guard let certificate = SecTrustGetCertificateAtIndex(trust, 0) else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        let data = SecCertificateCopyData(certificate) as Data
-        let actualFingerprint = SHA256.hash(data: data)
-            .map { String(format: "%02x", $0) }
-            .joined()
-        guard actualFingerprint == expectedFingerprint else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        completionHandler(.useCredential, URLCredential(trust: trust))
     }
 }
 
@@ -1327,13 +1292,6 @@ private func safeFileName(_ value: String) -> String {
     return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "download.bin" : cleaned
 }
 
-private func normalizeFingerprint(_ value: String) -> String {
-    value
-        .replacingOccurrences(of: ":", with: "")
-        .replacingOccurrences(of: " ", with: "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .lowercased()
-}
 
 private func localFileURL(_ path: String?) -> URL? {
     guard let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
@@ -1397,16 +1355,106 @@ private func shortFingerprint(_ fingerprint: String) -> String {
     return "\(String(formatted.prefix(23)))...\(String(formatted.suffix(23)))"
 }
 
-private func streamPlayer(_ preview: PreviewContent) -> AVPlayer? {
-    guard let url = URL(string: preview.streamUrl) else { return nil }
-    if preview.bearerToken.isEmpty {
-        return AVPlayer(url: url)
+/// 播放器由预览页持有，列表同步和 SwiftUI 重绘不会重新创建播放会话。
+private struct MediaPreview: View {
+    let preview: PreviewContent
+    @State private var stream: MediaStream?
+    @State private var player: AVPlayer?
+    @State private var errorMessage: String?
+    @State private var buffering = true
+    @State private var watchdog: Task<Void, Never>?
+    @State private var observation: NSKeyValueObservation?
+    @State private var playback: NSKeyValueObservation?
+
+    var body: some View {
+        ZStack {
+            if let errorMessage {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle").font(.title)
+                    Text(errorMessage).multilineTextAlignment(.center)
+                    Button("重试", action: start).buttonStyle(.borderedProminent)
+                }.padding()
+            } else if let player {
+                VideoPlayer(player: player)
+                if preview.kind.name == "Audio" {
+                    Image(systemName: "waveform").font(.largeTitle).foregroundStyle(.white)
+                        .offset(y: -65).allowsHitTesting(false)
+                }
+                if buffering { ProgressView().tint(.white).allowsHitTesting(false) }
+            }
+        }
+        .onAppear(perform: start)
+        .onDisappear(perform: stop)
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
+            guard let item = note.object as? AVPlayerItem, player?.currentItem === item else { return }
+            fail(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemPlaybackStalled)) { note in
+            guard let item = note.object as? AVPlayerItem, let player, player.currentItem === item else { return }
+            watch(player)
+        }
     }
-    let asset = AVURLAsset(
-        url: url,
-        options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(preview.bearerToken)"]]
-    )
-    return AVPlayer(playerItem: AVPlayerItem(asset: asset))
+
+    private func start() {
+        stop()
+        errorMessage = nil
+        do {
+            guard let url = URL(string: preview.streamUrl) else { throw MediaFailure("播放地址无效") }
+            let source = try MediaStream(url: url, fileName: preview.fileName, token: preview.bearerToken,
+                                         fingerprint: preview.certificateFingerprint)
+            let item = AVPlayerItem(asset: source.asset)
+            let next = AVPlayer(playerItem: item)
+            stream = source
+            player = next
+            observation = item.observe(\.status, options: [.initial, .new]) { item, _ in
+                DispatchQueue.main.async {
+                    if self.player?.currentItem === item && item.status == .failed { self.fail(item.error) }
+                }
+            }
+            playback = next.observe(\.timeControlStatus, options: [.new]) { current, _ in
+                DispatchQueue.main.async {
+                    guard self.player === current else { return }
+                    if current.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                        self.watch(current)
+                    } else if current.timeControlStatus == .playing || current.currentItem?.status == .readyToPlay {
+                        self.watchdog?.cancel()
+                        self.buffering = false
+                    }
+                }
+            }
+            watch(next)
+            next.play()
+        } catch { fail(error) }
+    }
+
+    private func watch(_ current: AVPlayer) {
+        watchdog?.cancel()
+        buffering = true
+        watchdog = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
+            guard player === current, buffering, current.timeControlStatus != .playing else { return }
+            fail(URLError(.timedOut))
+        }
+    }
+
+    private func fail(_ error: Error?) {
+        errorMessage = stream?.lastFailure ?? MediaFailure.describe(error ?? mobileError("播放失败"))
+        stop()
+    }
+
+    private func stop() {
+        watchdog?.cancel()
+        watchdog = nil
+        observation?.invalidate()
+        observation = nil
+        playback?.invalidate()
+        playback = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        stream?.stop()
+        stream = nil
+    }
 }
 
 private func downloadStatusLabel(_ status: DownloadTaskStatus) -> String {

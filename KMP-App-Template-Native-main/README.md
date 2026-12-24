@@ -5,6 +5,14 @@ Kotlin Multiplatform native client for [LanFileServer](https://github.com/BCSDL/
 The [HarmonyOS ARM64 client](harmonyApp/README.md) uses ArkUI and a native Kotlin protocol library.
 It is currently a read-only preview build, with separate build and device-signing steps.
 
+## 音视频预览（1.8.0）
+
+点文件名在线播放。iOS 使用 AVFoundation，Android 使用 Media3。媒体请求只访问已配对的 HTTPS 文件接口，不向外部播放器转交地址或凭据。视频拖动依赖服务器保留 Range、Content-Range、ETag 和 206 响应，反向代理不要把分段改成完整下载。播放卡住时先看错误提示：证书问题请核对电脑身份；403 由管理员确认共享范围；文件变化后刷新目录；解码失败可下载原件，再用本地播放器打开。
+
+识别扩展名不代表设备可以解码，服务端不做转码。华为 LYA-AL10 测试样片中，H.264 的 MP4/MOV/MKV/3GP、VP8 WebM、MPEG-4 AVI 和 MP3、M4A、AAC、WAV、FLAC、Ogg Vorbis、Opus 通过播放与跳转；AIFF 未能解码。裸 AAC 跳转为近似定位。播放列表不会作为媒体文件打开。
+
+回归测试：电脑准备 Node、OpenSSL 和 FFmpeg，运行 `node scripts/media-fixtures.mjs`，它只在 127.0.0.1:19847 提供生成的无声样片、测试证书和测试凭据，不使用已部署的服务。安装下文的独立测试包后，在仅连接测试机且端口未占用时执行 `adb -d reverse tcp:19847 tcp:19847`，再执行 `adb -d shell am instrument -w -e media true -e testTlsPin <READY后的测试指纹> com.jetbrains.kmpapp.queuecheck.test/com.jetbrains.kmpapp.downloads.QueueCheckRunner`。检查每种格式和错误响应的结果。结束后 `adb -d reverse --remove tcp:19847`、卸载两个独立测试包，停止样片服务。iOS CI 在 macOS 上使用同一份 Swift 读取器、AVFoundation 和样片进行解码与请求拒绝测试，不能替代 iPhone 真机检查。
+
 ## Android 传输队列与文件夹上传
 
 Android 1.6.0 配合服务端 2.0.0-preview.8：队列中的编号就是电脑管理页「传输监控」里的编号。可按编号片段或文件名搜索。暂停、重试、断线续传沿用原编号；重新新建任务会获得新编号。手机记录尝试次数、最近异常和完成时间，最近 500 个已完成任务可回看。点击「查询电脑端记录」可对照服务器实际收发的字节和近期事件。本机无法联网时仍能看手机记录，结果回报失败不影响文件，下次手动查询可补报。

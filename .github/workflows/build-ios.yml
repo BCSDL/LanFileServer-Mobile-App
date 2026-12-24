@@ -8,6 +8,39 @@ on:
   workflow_dispatch:
 
 jobs:
+  media:
+    name: Check authenticated AVFoundation playback
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Decode local video and audio fixtures over pinned HTTPS
+        working-directory: KMP-App-Template-Native-main
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          xcrun swiftc -swift-version 5 -parse-as-library iosApp/iosApp/MediaStream.swift \
+            iosApp/Tests/MediaStreamCheck.swift -o "$RUNNER_TEMP/media-check"
+          command -v ffmpeg || brew install ffmpeg
+          node scripts/media-fixtures.mjs --apple > "$RUNNER_TEMP/ranges.log" &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in {1..60}; do
+            grep -q '^READY ' "$RUNNER_TEMP/ranges.log" && break
+            kill -0 "$server"
+            sleep 1
+          done
+          pin=$(awk '/^READY / {print $2}' "$RUNNER_TEMP/ranges.log")
+          test "${#pin}" = 64
+          "$RUNNER_TEMP/media-check" "$pin"
+          grep -q '^mp4 206 ' "$RUNNER_TEMP/ranges.log"
+          grep -q '^mov 206 ' "$RUNNER_TEMP/ranges.log"
+          grep -q '^mp3 206 ' "$RUNNER_TEMP/ranges.log"
+
   build:
     name: Build iOS simulator app
     runs-on: macos-latest

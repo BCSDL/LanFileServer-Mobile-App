@@ -49,6 +49,33 @@ class PreviewCompatibilityTest {
     }
 
     @Test
+    fun mediaUsesAuthenticatedStreamWithoutPrefetchingFilesOrFollowingPlaylists() =
+        withServer("{}", HttpStatusCode.OK) { repo, calls ->
+            val paired = server.copy(certificateFingerprint = "af".repeat(32))
+            val formats = mapOf(
+                PreviewKind.Video to "MP4 m4v MOV qt webm mkv avi 3gp 3gpp 3g2 mpg mpeg m2ts mts flv wmv ogv",
+                PreviewKind.Audio to "mp3 m4a M4B aac wav wave flac ogg oga opus aif aiff aifc caf amr ac3 eac3 mka weba wma",
+            )
+            for ((kind, extensions) in formats) {
+                for (ext in extensions.split(" ")) {
+                    val name = "片段 #1+2.$ext"
+                    val file = photo.copy(name = name, path = "/$name", size = 5_000_000_000)
+                    assertTrue(repo.canPreview(file))
+                    assertFalse(repo.canAutoThumbnail(paired, file))
+                    val media = repo.preview(paired, file)
+                    assertEquals(kind, media.kind)
+                    assertEquals(file.size, media.size)
+                    assertEquals(paired.token, media.bearerToken)
+                    assertEquals(paired.certificateFingerprint, media.certificateFingerprint)
+                    assertEquals("https://localhost:5443/api/stream?rootId=r&path=%2F%E7%89%87%E6%AE%B5%20%231%2B2.$ext", media.streamUrl)
+                }
+            }
+            assertFalse(repo.canPreview(photo.copy(name = "external.m3u8")))
+            assertFalse(repo.canPreview(photo.copy(name = "external.mpd")))
+            assertTrue(calls.isEmpty())
+        }
+
+    @Test
     fun plaintextCredentialsDoNotReachNetwork() = runBlocking {
         var calls = 0
         val client = HttpClient(MockEngine { calls++; error("Unexpected network request") })

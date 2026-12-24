@@ -1,0 +1,102 @@
+package com.jetbrains.kmpapp.downloads
+
+import android.app.Instrumentation
+import android.graphics.SurfaceTexture
+import android.os.Bundle
+import android.view.Surface
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import com.jetbrains.kmpapp.data.PreviewContent
+import com.jetbrains.kmpapp.data.PreviewKind
+import com.jetbrains.kmpapp.screens.createStreamPlayer
+import com.jetbrains.kmpapp.screens.playbackMessage
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** 仅访问 adb reverse 映射的临时 HTTPS 样片服务，不访问真实用户配对或下载。 */
+internal fun Instrumentation.checkMedia(pin: String): String {
+    val videos = listOf("mp4", "mov", "3gp", "mkv", "webm", "avi")
+    val formats = videos + listOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff")
+    val results = mutableListOf<String>()
+    for (ext in formats + listOf("forbidden", "redirect", "badpin", "expired")) {
+        val actual = if (ext == "expired" || ext == "badpin") "mp4" else ext
+        val preview = PreviewContent(
+            fileName = "样片 #1+2.$actual",
+            kind = if (actual in videos) PreviewKind.Video else PreviewKind.Audio,
+            streamUrl = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2.$actual",
+            bearerToken = if (ext == "expired") "invalid" else "sample-only",
+            certificateFingerprint = if (ext == "badpin") "0".repeat(64) else pin,
+        )
+        val first = CountDownLatch(1)
+        val afterSeek = CountDownLatch(1)
+        var problem: String? = null
+        var seeking = false
+        lateinit var player: ExoPlayer
+        var texture: SurfaceTexture? = null
+        var surface: Surface? = null
+        try {
+            runOnMainSync {
+                player = createStreamPlayer(targetContext, preview)
+                player.volume = 0f
+                if (actual in videos) {
+                    texture = SurfaceTexture(false)
+                    surface = Surface(texture)
+                    player.setVideoSurface(surface)
+                }
+                player.addListener(object : Player.Listener {
+                    override fun onRenderedFirstFrame() {
+                        if (seeking) afterSeek.countDown() else first.countDown()
+                    }
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (actual !in videos && isPlaying) {
+                            if (seeking) afterSeek.countDown() else first.countDown()
+                        }
+                    }
+                    override fun onPlayerError(error: PlaybackException) {
+                        problem = playbackMessage(error)
+                        first.countDown()
+                        afterSeek.countDown()
+                    }
+                })
+                player.prepare()
+                player.play()
+            }
+            if (!first.await(12, TimeUnit.SECONDS)) problem = "startup timeout"
+            if (problem == null) {
+                runOnMainSync {
+                    player.pause()
+                    seeking = true
+                    player.seekTo(3500)
+                    player.play()
+                }
+                if (!afterSeek.await(8, TimeUnit.SECONDS)) problem = "seek timeout"
+                var position = 0L
+                var seekable = false
+                for (sample in 1..20) {
+                    Thread.sleep(100)
+                    runOnMainSync {
+                        position = player.currentPosition
+                        seekable = player.isCurrentMediaItemSeekable
+                    }
+                    if (position > 3500 || problem != null) break
+                }
+                if (problem == null && (!seekable || position <= 3500)) problem = "seekable=$seekable position=$position"
+            }
+        } finally {
+            runOnMainSync {
+                player.release()
+                surface?.release()
+                texture?.release()
+            }
+        }
+        val expected = mapOf("expired" to "配对", "badpin" to "HTTPS", "forbidden" to "权限", "redirect" to "302")[ext]
+        val ok = if (expected == null) problem == null else problem?.contains(expected) == true
+        val outcome = "$ext=" + if (ok) "PASS" else problem ?: "unexpected success"
+        sendStatus(1, Bundle().apply { putString("stream", outcome + "\n") })
+        results.add(outcome)
+    }
+    val required = setOf("mp4", "mov", "mp3", "wav", "m4a", "aac", "forbidden", "redirect", "badpin", "expired")
+    check(required.all { "$it=PASS" in results }) { results.joinToString() }
+    return "PASS: required playback and rejections; " + results.joinToString()
+}

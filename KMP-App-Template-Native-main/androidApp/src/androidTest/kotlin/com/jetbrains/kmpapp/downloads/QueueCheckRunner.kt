@@ -18,9 +18,11 @@ import io.ktor.client.request.get
 /** 真机回归仅允许独立包；后台调度器看不到此测试使用的临时队列。 */
 class QueueCheckRunner : Instrumentation() {
     private var expectedPin: String? = null
+    private var media = false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         expectedPin = arguments?.getString("testTlsPin")
+        media = arguments?.getString("media") == "true"
         start()
     }
 
@@ -28,6 +30,12 @@ class QueueCheckRunner : Instrumentation() {
         val report = Bundle()
         try {
             check(targetContext.packageName == "com.jetbrains.kmpapp.queuecheck")
+            if (media) {
+                val summary = checkMedia(requireNotNull(expectedPin))
+                report.putString("stream", summary)
+                finish(Activity.RESULT_OK, report)
+                return
+            }
             val sandbox = File(targetContext.cacheDir, UUID.randomUUID().toString())
             val context = object : ContextWrapper(targetContext) {
                 override fun getNoBackupFilesDir() = sandbox

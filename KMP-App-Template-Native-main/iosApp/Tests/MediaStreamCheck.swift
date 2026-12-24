@@ -1,0 +1,60 @@
+import AVFoundation
+import Foundation
+
+/// 直接编译 App 的读取器，在 Mac 的 AVFoundation 上解码测试片，不使用客户文件。
+@main
+struct MediaStreamCheck {
+    @MainActor
+    static func main() async throws {
+        let pin = CommandLine.arguments[1]
+        let url = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2."
+        func makeStream(_ ext: String, token: String = "sample-only", badPin: Bool = false) throws -> MediaStream {
+            try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
+                            fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
+        }
+        for ext in ["mp4", "mov", "m4a", "mp3", "wav", "flac", "aiff", "aac", "3gp", "mkv", "avi", "webm", "opus"] {
+            let source = try makeStream(ext)
+            defer { source.stop() }
+            do {
+                let video = ["mp4", "mov", "3gp", "mkv", "avi", "webm"].contains(ext)
+                let tracks = try await source.asset.loadTracks(withMediaType: video ? .video : .audio)
+                guard let track = tracks.first else { throw MediaFailure("Missing track") }
+                if video {
+                    let generator = AVAssetImageGenerator(asset: source.asset)
+                    generator.requestedTimeToleranceBefore = .zero
+                    generator.requestedTimeToleranceAfter = .zero
+                    for second in [0, 4, 1] {
+                        let frame = try await generator.image(at: CMTime(seconds: Double(second), preferredTimescale: 600))
+                        precondition(frame.image.width == 320 && frame.image.height == 180)
+                    }
+                } else {
+                    let reader = try AVAssetReader(asset: source.asset)
+                    let output = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
+                    reader.add(output)
+                    guard reader.startReading(), let buffer = output.copyNextSampleBuffer(),
+                          CMSampleBufferGetNumSamples(buffer) > 0 else {
+                        throw reader.error ?? MediaFailure("Audio did not decode")
+                    }
+                    reader.cancelReading()
+                }
+                print("DECODE PASS \(ext)")
+            } catch {
+                print("DECODE UNAVAILABLE \(ext) \(source.lastFailure ?? error.localizedDescription)")
+                if ["mp4", "mov", "mp3", "m4a", "wav"].contains(ext) { throw error }
+            }
+        }
+        for (ext, token, mismatch, expected) in [
+            ("mp4", "invalid", false, "配对"), ("forbidden", "sample-only", false, "权限"),
+            ("redirect", "sample-only", false, "302"), ("mp4", "sample-only", true, "HTTPS")
+        ] {
+            let source = try makeStream(ext, token: token, badPin: mismatch)
+            defer { source.stop() }
+            var rejected = false
+            do { _ = try await source.asset.load(.tracks) } catch { rejected = true }
+            guard rejected, source.lastFailure?.contains(expected) == true else {
+                throw MediaFailure("Expected \(expected), got \(source.lastFailure ?? "no loader error")")
+            }
+            print("REJECT PASS \(expected)")
+        }
+    }
+}

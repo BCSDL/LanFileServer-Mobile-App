@@ -46,8 +46,8 @@ android {
         applicationId = "com.jetbrains.kmpapp"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 8
-        versionName = "1.7.0"
+        versionCode = 9
+        versionName = "1.8.0"
         if (providers.gradleProperty("isolatedQueueCheck").orNull == "true") {
             testInstrumentationRunner = "com.jetbrains.kmpapp.downloads.QueueCheckRunner"
         }

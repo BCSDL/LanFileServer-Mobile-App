@@ -1,0 +1,240 @@
+import AVFoundation
+import CryptoKit
+import Foundation
+import Security
+import UniformTypeIdentifiers
+
+/// 配对时有指纹就必须匹配；正式证书使用系统信任链。文件读取不跟随重定向。
+final class PairedFileSession: NSObject, URLSessionTaskDelegate {
+    private let fingerprint: String
+    private let origin: URL
+
+    init(url: URL, fingerprint: String) {
+        origin = url
+        self.fingerprint = fingerprint.replacingOccurrences(of: ":", with: "")
+            .filter { !$0.isWhitespace }.lowercased()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, !fingerprint.isEmpty else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        guard origin.scheme == "https", origin.host?.lowercased() == space.host.lowercased(),
+              (origin.port ?? 443) == space.port, let trust = space.serverTrust,
+              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let certificate = chain.first else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let actual = SHA256.hash(data: SecCertificateCopyData(certificate) as Data)
+            .map { String(format: "%02x", $0) }.joined()
+        guard actual == fingerprint else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+}
+
+struct MediaFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+    init(_ message: String) { self.message = message }
+
+    static func describe(_ error: Error) -> String {
+        if let failure = error as? MediaFailure { return failure.message }
+        guard let urlError = error as? URLError else {
+            return "无法解码此媒体，请检查文件或下载后用其他播放器打开"
+        }
+        switch urlError.code {
+        case .timedOut: return "缓冲超时，请检查局域网连接"
+        case .serverCertificateUntrusted, .secureConnectionFailed, .userCancelledAuthentication,
+             .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot, .cancelled:
+            return "HTTPS 验证失败，请核对服务器证书和配对信息"
+        default: return "无法读取媒体，请检查局域网和服务器连接"
+        }
+    }
+}
+
+/// AVFoundation 只看到本地虚拟 URL。真正的网络请求固定到已配对的单个 HTTPS 文件。
+/// 播放器和 URLSession 回调均在主队列串行处理；IO 由 URLSession 异步执行。
+final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate {
+    private final class Read {
+        let loading: AVAssetResourceLoadingRequest
+        let start: Int64
+        let end: Int64?
+        var received: Int64 = 0
+        var expected: Int64 = 0
+
+        init(_ loading: AVAssetResourceLoadingRequest, start: Int64, end: Int64?) {
+            self.loading = loading
+            self.start = start
+            self.end = end
+        }
+    }
+
+    let asset: AVURLAsset
+    private let request: URLRequest
+    private let contentType: String
+    private let security: PairedFileSession
+    private var session: URLSession?
+    private var reads: [URLSessionTask: Read] = [:]
+    private var length: Int64?
+    private var etag: String?
+    private(set) var lastFailure: String?
+
+    init(url: URL, fileName: String, token: String, fingerprint: String) throws {
+        guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
+              !token.isEmpty else { throw MediaFailure("无效的 HTTPS 播放地址或配对信息") }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let local = URL(string: "lanmedia://preview/item")!.appendingPathExtension(ext)
+        asset = AVURLAsset(url: local)
+        contentType = UTType(filenameExtension: ext)?.identifier ?? UTType.data.identifier
+        var template = URLRequest(url: url)
+        template.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        template.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request = template
+        security = PairedFileSession(url: url, fingerprint: fingerprint)
+        super.init()
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 15
+        session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
+        asset.resourceLoader.setDelegate(self, queue: .main)
+    }
+
+    func stop() {
+        asset.resourceLoader.setDelegate(nil, queue: nil)
+        reads.removeAll()
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        security.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        shouldWaitForLoadingOfRequestedResource loading: AVAssetResourceLoadingRequest) -> Bool {
+        guard let session, loading.request.url == asset.url else { return false }
+        let start: Int64
+        let end: Int64?
+        if loading.contentInformationRequest != nil {
+            // 探测只需总长度、媒体类型和分段能力，不把前两个字节当成播放数据。
+            start = 0
+            end = 1
+        } else if let data = loading.dataRequest {
+            start = max(data.currentOffset, data.requestedOffset)
+            let (limit, overflow) = data.requestedOffset.addingReportingOverflow(Int64(data.requestedLength))
+            guard start >= 0, data.requestsAllDataToEndOfResource || (!overflow && limit > start) else {
+                return false
+            }
+            if let length, start >= length {
+                loading.finishLoading()
+                return true
+            }
+            end = data.requestsAllDataToEndOfResource ? nil : limit - 1
+        } else { return false }
+
+        var part = request
+        part.setValue("bytes=\(start)-\(end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
+        if let etag { part.setValue(etag, forHTTPHeaderField: "If-Range") }
+        let task = session.dataTask(with: part)
+        reads[task] = Read(loading, start: start, end: end)
+        task.resume()
+        return true
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loading: AVAssetResourceLoadingRequest) {
+        guard let task = reads.first(where: { $0.value.loading === loading })?.key else { return }
+        reads.removeValue(forKey: task)
+        task.cancel()
+    }
+
+    private func validate(_ response: HTTPURLResponse, read: Read) throws {
+        switch response.statusCode {
+        case 206: break
+        case 401: throw MediaFailure("配对已失效，请重新配对")
+        case 403: throw MediaFailure("没有此文件的读取权限")
+        case 400, 404, 416: throw MediaFailure("文件或共享路径已变化，请刷新目录")
+        case 429: throw MediaFailure("当前传输任务较多，请稍后重试")
+        case 200: throw MediaFailure("文件已变化或服务器未按分段响应，请刷新目录")
+        default: throw MediaFailure("媒体读取失败（HTTP \(response.statusCode)）")
+        }
+        let parts = response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/")
+        let tag = response.value(forHTTPHeaderField: "ETag")
+        guard let parts, parts.count == 2, let total = Int64(parts[1]), total > read.start,
+              length == nil || total == length, etag == nil || tag == etag else {
+            throw MediaFailure("文件长度或版本已变化，请刷新目录")
+        }
+        let last = min(read.end ?? (total - 1), total - 1)
+        guard parts[0] == "bytes \(read.start)-\(last)" else {
+            throw MediaFailure("服务器返回了不匹配的媒体范围")
+        }
+        read.expected = last - read.start + 1
+        length = total
+        etag = tag
+        if let info = read.loading.contentInformationRequest {
+            info.contentType = contentType
+            info.contentLength = total
+            info.isByteRangeAccessSupported = true
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let read = reads[dataTask], let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        do {
+            try validate(http, read: read)
+            completionHandler(.allow)
+        } catch {
+            finish(dataTask, error: error)
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let read = reads[dataTask], !read.loading.isCancelled else { return }
+        guard data.count <= read.expected - read.received else {
+            finish(dataTask, error: MediaFailure("媒体数据超出请求范围"))
+            dataTask.cancel()
+            return
+        }
+        read.received += Int64(data.count)
+        if read.loading.contentInformationRequest == nil { read.loading.dataRequest?.respond(with: data) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(task, error: error)
+    }
+
+    private func finish(_ task: URLSessionTask, error: Error?) {
+        guard let read = reads.removeValue(forKey: task), !read.loading.isCancelled else { return }
+        if let error = error ?? (read.received != read.expected ? URLError(.networkConnectionLost) : nil) {
+            lastFailure = MediaFailure.describe(error)
+            read.loading.finishLoading(with: error)
+        } else {
+            read.loading.finishLoading()
+        }
+    }
+}

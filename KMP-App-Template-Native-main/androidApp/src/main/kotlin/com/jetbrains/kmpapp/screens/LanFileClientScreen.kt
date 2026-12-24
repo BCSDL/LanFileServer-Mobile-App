@@ -21,13 +21,9 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.runtime.DisposableEffect
-import androidx.media3.common.MediaItem
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
 import androidx.media3.ui.PlayerView
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import com.jetbrains.kmpapp.data.secureLanClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -342,15 +338,19 @@ fun LanFileClientScreen() {
         }
 
         state.preview?.let { preview ->
+            val previewItem = FileItem(
+                rootId = preview.rootId,
+                name = preview.fileName,
+                path = preview.path,
+                size = preview.size,
+            )
             PreviewDialog(
                 preview = preview,
+                onDownload = {
+                    viewModel.closePreview()
+                    download(listOf(previewItem))
+                },
                 onOpenSystem = {
-                    val previewItem = FileItem(
-                        rootId = preview.rootId,
-                        name = preview.fileName,
-                        path = preview.path,
-                        size = preview.size,
-                    )
                     viewModel.saveFileAs(previewItem) { fileName, bytes ->
                         val downloaded = withContext(Dispatchers.IO) {
                             savePreviewTempFile(context, fileName, bytes)
@@ -1555,10 +1555,10 @@ private fun FileSortKey.label(): String {
 @Composable
 private fun PreviewDialog(
     preview: PreviewContent,
+    onDownload: () -> Unit,
     onOpenSystem: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
     Dialog(onDismissRequest = onDismiss) {
         Card(shape = RoundedCornerShape(8.dp)) {
             Column(
@@ -1567,7 +1567,7 @@ private fun PreviewDialog(
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(preview.fileName, style = MaterialTheme.typography.titleMedium)
+                Text(preview.fileName, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 when (preview.kind) {
                     PreviewKind.Image -> {
                         val imageBitmap = remember(preview.imageBase64) {
@@ -1606,7 +1606,8 @@ private fun PreviewDialog(
                             preview = preview,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .size(width = 320.dp, height = if (preview.kind == PreviewKind.Audio) 96.dp else 320.dp),
+                                .weight(1f, fill = false)
+                                .size(width = 320.dp, height = if (preview.kind == PreviewKind.Audio) 160.dp else 320.dp),
                         )
                     }
                     PreviewKind.Pdf,
@@ -1629,21 +1630,11 @@ private fun PreviewDialog(
                         }
                     }
                 }
-                if (preview.streamUrl.isNotBlank() && (preview.kind == PreviewKind.Video || preview.kind == PreviewKind.Audio)) {
-                    TextButton(onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW)
-                            .setData(preview.streamUrl.toUri())
-                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        runCatching { context.startActivity(Intent.createChooser(intent, "打开流媒体")) }
-                            .onFailure {
-                                Toast.makeText(context, "没有可打开该媒体的应用", Toast.LENGTH_SHORT).show()
-                            }
-                    }) {
-                        Text("用其它应用打开")
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (preview.kind == PreviewKind.Video || preview.kind == PreviewKind.Audio) {
+                        TextButton(onClick = onDownload) { Text("加入下载队列") }
                     }
-                }
-                OutlinedButton(onClick = onDismiss) {
-                    Text("关闭")
+                    OutlinedButton(onClick = onDismiss) { Text("关闭") }
                 }
             }
         }
@@ -1657,20 +1648,64 @@ private fun StreamPlayer(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val player = remember(preview) {
-        val url = preview.streamUrl.toHttpUrl()
-        val origin = url.newBuilder().encodedPath("/").query(null).build().toString()
-        val client = secureLanClient(origin, preview.certificateFingerprint)
-        val source = OkHttpDataSource.Factory(client).setDefaultRequestProperties(
-            mapOf("Authorization" to "Bearer ${preview.bearerToken}"))
-        ExoPlayer.Builder(context).build().apply {
-            setMediaSource(ProgressiveMediaSource.Factory(source).createMediaSource(MediaItem.fromUri(preview.streamUrl)))
+    var attempt by remember(preview) { mutableStateOf(0) }
+    val result = remember(preview, attempt) { runCatching { createStreamPlayer(context, preview) } }
+    val player = result.getOrNull()
+    var failure by remember(result, attempt) { mutableStateOf(result.exceptionOrNull()?.let { playbackMessage(it) }) }
+    var waiting by remember(player) { mutableStateOf(true) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) { failure = playbackMessage(error) }
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                waiting = playbackState == Player.STATE_BUFFERING
+            }
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                if (tracks.containsType(androidx.media3.common.C.TRACK_TYPE_VIDEO) &&
+                    !tracks.isTypeSelected(androidx.media3.common.C.TRACK_TYPE_VIDEO)) {
+                    failure = "设备不支持此视频编码，可下载后用其他播放器打开"
+                    player?.stop()
+                }
+            }
+        }
+        player?.apply {
+            addListener(listener)
             prepare()
-            playWhenReady = true
+            play()
+        }
+        onDispose {
+            player?.removeListener(listener)
+            player?.release()
         }
     }
-    DisposableEffect(player) { onDispose { player.release() } }
-    AndroidView(modifier = modifier, factory = { PlayerView(it) }, update = { it.player = player })
+    LaunchedEffect(player, waiting, failure) {
+        if (player != null && waiting && failure == null) {
+            kotlinx.coroutines.delay(20000)
+            if (player.playbackState == Player.STATE_BUFFERING) {
+                failure = "缓冲超时，请检查局域网连接"
+                player.stop()
+            }
+        }
+    }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        val message = failure
+        if (message != null) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(message, style = MaterialTheme.typography.bodyMedium)
+                Button(onClick = { attempt++ }) { Text("重试") }
+            }
+        } else if (player != null) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = {
+                    PlayerView(it).apply {
+                        if (preview.kind == PreviewKind.Audio) controllerShowTimeoutMs = 0
+                    }
+                },
+                update = { it.player = player },
+            )
+            if (waiting) CircularProgressIndicator()
+        }
+    }
 }
 
 @Composable
