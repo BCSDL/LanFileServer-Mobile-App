@@ -1640,7 +1640,7 @@ private fun PreviewDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f, fill = false)
-                                .size(width = 320.dp, height = if (preview.kind == PreviewKind.Audio) 160.dp else 320.dp),
+                                .size(width = 320.dp, height = if (preview.kind == PreviewKind.Audio) 224.dp else 320.dp),
                         )
                     }
                     PreviewKind.Pdf,
@@ -1682,20 +1682,51 @@ private fun StreamPlayer(
 ) {
     val context = LocalContext.current
     var attempt by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
-    val result = remember(preview, attempt) { runCatching { createStreamPlayer(context, preview) } }
+    var choice by remember(preview) { mutableStateOf("自动") }
+    var height by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var fallback by remember(preview, choice, height, attempt) { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    val compatibility = fallback || choice == "兼容" || height > 0
+    val session = remember(preview, choice, height, fallback, attempt) {
+        if (compatibility) CompatibleSession(preview, height, !fallback) else null
+    }
+    var playlist by remember(session) { mutableStateOf<String?>(null) }
+    var openingError by remember(session) { mutableStateOf<String?>(null) }
+    DisposableEffect(session) { onDispose { session?.close() } }
+    LaunchedEffect(session) {
+        if (session != null) {
+            try {
+                playlist = withContext(Dispatchers.IO) { session.open() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                openingError = if (e is MediaStartException) {
+                    e.message
+                } else "无法建立兼容播放会话"
+            }
+        }
+    }
+    val result = remember(preview, session, playlist, attempt) {
+        runCatching { if (compatibility && playlist == null) null else createStreamPlayer(context, preview, playlist) }
+    }
     val player = result.getOrNull()
     var failure by remember(result, attempt) { mutableStateOf(result.exceptionOrNull()?.let { playbackMessage(it) }) }
     var waiting by remember(player) { mutableStateOf(true) }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) { failure = playbackMessage(error) }
+            override fun onPlayerError(error: PlaybackException) {
+                if (choice == "自动" && !compatibility && error.errorCode in 3000..4999) {
+                    fallback = true
+                } else failure = playbackMessage(error)
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 waiting = playbackState == Player.STATE_BUFFERING
             }
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
-                if (tracks.containsType(androidx.media3.common.C.TRACK_TYPE_VIDEO) &&
-                    !tracks.isTypeSelected(androidx.media3.common.C.TRACK_TYPE_VIDEO)) {
-                    failure = "设备不支持此视频编码，可下载后用其他播放器打开"
+                if (listOf(androidx.media3.common.C.TRACK_TYPE_VIDEO, androidx.media3.common.C.TRACK_TYPE_AUDIO)
+                        .any { tracks.containsType(it) && !tracks.isTypeSelected(it) }) {
+                    if (choice == "自动" && !compatibility) fallback = true
+                    else failure = "设备不支持此编码，请切换兼容播放或下载原文件"
                     player?.stop()
                 }
             }
@@ -1712,15 +1743,45 @@ private fun StreamPlayer(
     }
     LaunchedEffect(player, waiting, failure) {
         if (player != null && waiting && failure == null) {
-            kotlinx.coroutines.delay(20000)
+            kotlinx.coroutines.delay(if (compatibility) 60000L else 20000L)
             if (player.playbackState == Player.STATE_BUFFERING) {
                 failure = "缓冲超时，请检查局域网连接"
                 player.stop()
             }
         }
     }
-    Box(modifier, contentAlignment = Alignment.Center) {
-        val message = failure
+    Column(modifier) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            listOf("自动", "原片", "兼容").forEach { option ->
+                FilterChip(selected = choice == option, onClick = {
+                    choice = option
+                    height = 0
+                    attempt++
+                }, label = { Text(option) })
+            }
+            if (preview.kind == PreviewKind.Video && choice != "原片") {
+                Box {
+                    TextButton(onClick = { menu = true }) { Text(if (height == 0) "画质" else "${height}p") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        listOf(0, 1080, 720, 480).forEach { h ->
+                            DropdownMenuItem(text = { Text(if (h == 0) "自动画质" else "${h}p") }, onClick = {
+                                menu = false
+                                height = h
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if (playlist != null) {
+            Text(when (session?.mode) {
+                "audio" -> "音轨转换"
+                "remux" -> "无损转封装"
+                else -> "视频转码"
+            }, style = MaterialTheme.typography.labelSmall)
+        }
+        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+        val message = openingError ?: failure
         if (message != null) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text(message, style = MaterialTheme.typography.bodyMedium)
@@ -1737,6 +1798,9 @@ private fun StreamPlayer(
                 update = { it.player = player },
             )
             if (waiting) CircularProgressIndicator()
+        } else {
+            CircularProgressIndicator()
+        }
         }
     }
 }

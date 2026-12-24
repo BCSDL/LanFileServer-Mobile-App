@@ -10,6 +10,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.jetbrains.kmpapp.data.PreviewContent
 import com.jetbrains.kmpapp.data.PreviewKind
 import com.jetbrains.kmpapp.screens.createStreamPlayer
+import com.jetbrains.kmpapp.screens.CompatibleSession
 import com.jetbrains.kmpapp.screens.mediaCover
 import kotlinx.coroutines.runBlocking
 import com.jetbrains.kmpapp.screens.playbackMessage
@@ -17,12 +18,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** 仅访问 adb reverse 映射的临时 HTTPS 样片服务，不访问真实用户配对或下载。 */
-internal fun Instrumentation.checkMedia(pin: String): String {
+internal fun Instrumentation.checkMedia(pin: String, server: Boolean): String {
     val videos = listOf("mp4", "mov", "3gp", "mkv", "webm", "avi")
     val formats = videos + listOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff")
     val results = mutableListOf<String>()
-    for (ext in formats + listOf("cover", "forbidden", "redirect", "badpin", "expired")) {
-        val actual = if (ext == "expired" || ext == "badpin") "mp4" else ext
+    val hls = listOf("hls-mkv", "hls-aiff")
+    val cases = if (server) hls + "force-mkv" else formats + hls + listOf("cover", "forbidden", "redirect", "badpin", "expired")
+    for (ext in cases) {
+        val actual = if (ext == "expired" || ext == "badpin") "mp4" else ext.substringAfter('-')
         val preview = PreviewContent(
             fileName = if (ext == "cover") "样片 #1+2.mp3" else "样片 #1+2.$actual",
             kind = if (actual in videos) PreviewKind.Video else PreviewKind.Audio,
@@ -46,9 +49,12 @@ internal fun Instrumentation.checkMedia(pin: String): String {
         lateinit var player: ExoPlayer
         var texture: SurfaceTexture? = null
         var surface: Surface? = null
+        val session = if (ext in hls || server) CompatibleSession(preview, 0, ext.startsWith("force")) else null
+        val seekTime = if (server) 9500L else 3500L
         try {
+            val playlist = session?.open()
             runOnMainSync {
-                player = createStreamPlayer(targetContext, preview)
+                player = createStreamPlayer(targetContext, preview, playlist)
                 player.volume = 0f
                 if (actual in videos) {
                     texture = SurfaceTexture(false)
@@ -78,7 +84,7 @@ internal fun Instrumentation.checkMedia(pin: String): String {
                 runOnMainSync {
                     player.pause()
                     seeking = true
-                    player.seekTo(3500)
+                    player.seekTo(seekTime)
                     player.play()
                 }
                 if (!afterSeek.await(8, TimeUnit.SECONDS)) problem = "seek timeout"
@@ -90,9 +96,9 @@ internal fun Instrumentation.checkMedia(pin: String): String {
                         position = player.currentPosition
                         seekable = player.isCurrentMediaItemSeekable
                     }
-                    if (position > 3500 || problem != null) break
+                    if (position > seekTime || problem != null) break
                 }
-                if (problem == null && (!seekable || position <= 3500)) problem = "seekable=$seekable position=$position"
+                if (problem == null && (!seekable || position <= seekTime)) problem = "seekable=$seekable position=$position"
             }
         } finally {
             runOnMainSync {
@@ -100,6 +106,7 @@ internal fun Instrumentation.checkMedia(pin: String): String {
                 surface?.release()
                 texture?.release()
             }
+            session?.close()
         }
         val expected = mapOf("expired" to "配对", "badpin" to "HTTPS", "forbidden" to "权限", "redirect" to "302")[ext]
         val ok = if (expected == null) problem == null else problem?.contains(expected) == true
@@ -107,7 +114,11 @@ internal fun Instrumentation.checkMedia(pin: String): String {
         sendStatus(1, Bundle().apply { putString("stream", outcome + "\n") })
         results.add(outcome)
     }
-    val required = setOf("mp4", "mov", "mp3", "wav", "m4a", "aac", "forbidden", "redirect", "badpin", "expired")
+    val required = setOf("mp4", "mov", "mp3", "wav", "m4a", "aac", "forbidden", "redirect", "badpin", "expired", "hls-mkv", "hls-aiff")
+    if (server) {
+        check(cases.all { "$it=PASS" in results }) { results.joinToString() }
+        return "PASS: server segments; " + results.joinToString()
+    }
     check(required.all { "$it=PASS" in results }) { results.joinToString() }
     return "PASS: required playback and rejections; " + results.joinToString()
 }
