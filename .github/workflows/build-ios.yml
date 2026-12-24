@@ -28,7 +28,7 @@ jobs:
           command -v ffmpeg || brew install ffmpeg
           node scripts/media-fixtures.mjs --apple > "$RUNNER_TEMP/ranges.log" &
           server=$!
-          trap 'kill "$server" 2>/dev/null || true' EXIT
+          trap 'kill "$server" 2>/dev/null || true; tail -n +2 "$RUNNER_TEMP/ranges.log" | tail -n 50' EXIT
           for i in {1..60}; do
             grep -q '^READY ' "$RUNNER_TEMP/ranges.log" && break
             kill -0 "$server"

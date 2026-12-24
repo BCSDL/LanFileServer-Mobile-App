@@ -66,7 +66,7 @@ struct MediaFailure: LocalizedError {
 }
 
 /// AVFoundation 只看到本地虚拟 URL。真正的网络请求固定到已配对的单个 HTTPS 文件。
-/// 播放器和 URLSession 回调均在主队列串行处理；IO 由 URLSession 异步执行。
+/// AVFoundation 读取与 URLSession 回调共用专有串行队列，避免解码或 UI 阻塞网络回调。
 final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate {
     private final class Read {
         let loading: AVAssetResourceLoadingRequest
@@ -86,11 +86,13 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private let request: URLRequest
     private let contentType: String
     private let security: PairedFileSession
+    private let queue = DispatchQueue(label: "com.bcsdl.lanfileserver.media")
     private var session: URLSession?
     private var reads: [URLSessionTask: Read] = [:]
     private var length: Int64?
     private var etag: String?
-    private(set) var lastFailure: String?
+    private var failure: String?
+    var lastFailure: String? { queue.sync { failure } }
 
     init(url: URL, fileName: String, token: String, fingerprint: String) throws {
         guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
@@ -109,15 +111,20 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         config.urlCache = nil
         config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = 15
-        session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
-        asset.resourceLoader.setDelegate(self, queue: .main)
+        let callbacks = OperationQueue()
+        callbacks.maxConcurrentOperationCount = 1
+        callbacks.underlyingQueue = queue
+        session = URLSession(configuration: config, delegate: self, delegateQueue: callbacks)
+        asset.resourceLoader.setDelegate(self, queue: queue)
     }
 
     func stop() {
         asset.resourceLoader.setDelegate(nil, queue: nil)
-        reads.removeAll()
-        session?.invalidateAndCancel()
-        session = nil
+        queue.async {
+            self.reads.removeAll()
+            self.session?.invalidateAndCancel()
+            self.session = nil
+        }
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -231,7 +238,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private func finish(_ task: URLSessionTask, error: Error?) {
         guard let read = reads.removeValue(forKey: task), !read.loading.isCancelled else { return }
         if let error = error ?? (read.received != read.expected ? URLError(.networkConnectionLost) : nil) {
-            lastFailure = MediaFailure.describe(error)
+            failure = MediaFailure.describe(error)
             read.loading.finishLoading(with: error)
         } else {
             read.loading.finishLoading()

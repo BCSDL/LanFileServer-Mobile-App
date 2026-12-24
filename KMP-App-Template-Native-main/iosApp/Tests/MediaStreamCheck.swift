@@ -4,6 +4,10 @@ import Foundation
 /// 直接编译 App 的读取器，在 Mac 的 AVFoundation 上解码测试片，不使用客户文件。
 @main
 struct MediaStreamCheck {
+    static func log(_ line: String) {
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
+
     @MainActor
     static func main() async throws {
         let pin = CommandLine.arguments[1]
@@ -13,6 +17,7 @@ struct MediaStreamCheck {
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
         for ext in ["mp4", "mov", "m4a", "mp3", "wav", "flac", "aiff", "aac", "3gp", "mkv", "avi", "webm", "opus"] {
+            log("DECODE START \(ext)")
             let source = try makeStream(ext)
             defer { source.stop() }
             do {
@@ -37,9 +42,9 @@ struct MediaStreamCheck {
                     }
                     reader.cancelReading()
                 }
-                print("DECODE PASS \(ext)")
+                log("DECODE PASS \(ext)")
             } catch {
-                print("DECODE UNAVAILABLE \(ext) \(source.lastFailure ?? error.localizedDescription)")
+                log("DECODE UNAVAILABLE \(ext) \(source.lastFailure ?? error.localizedDescription)")
                 if ["mp4", "mov", "mp3", "m4a", "wav"].contains(ext) { throw error }
             }
         }
@@ -54,7 +59,7 @@ struct MediaStreamCheck {
             guard rejected, source.lastFailure?.contains(expected) == true else {
                 throw MediaFailure("Expected \(expected), got \(source.lastFailure ?? "no loader error")")
             }
-            print("REJECT PASS \(expected)")
+            log("REJECT PASS \(expected)")
         }
     }
 }
