@@ -24,7 +24,7 @@ internal fun Instrumentation.checkMedia(pin: String): String {
     for (ext in formats + listOf("cover", "forbidden", "redirect", "badpin", "expired")) {
         val actual = if (ext == "expired" || ext == "badpin") "mp4" else ext
         val preview = PreviewContent(
-            fileName = "样片 #1+2.$actual",
+            fileName = if (ext == "cover") "样片 #1+2.mp3" else "样片 #1+2.$actual",
             kind = if (actual in videos) PreviewKind.Video else PreviewKind.Audio,
             streamUrl = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2.$actual",
             bearerToken = if (ext == "expired") "invalid" else "sample-only",

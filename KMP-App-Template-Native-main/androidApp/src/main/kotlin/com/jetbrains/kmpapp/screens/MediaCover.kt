@@ -7,6 +7,8 @@ import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.graphics.scale
+import androidx.media3.extractor.metadata.id3.ApicFrame
+import androidx.media3.extractor.metadata.id3.Id3Decoder
 import com.jetbrains.kmpapp.data.PreviewContent
 import com.jetbrains.kmpapp.data.PreviewKind
 import com.jetbrains.kmpapp.data.secureLanClient
@@ -34,6 +36,9 @@ internal suspend fun mediaCover(preview: PreviewContent): Bitmap? = slots.withPe
     withContext(Dispatchers.IO) {
         try {
             CoverSource(preview, currentCoroutineContext().job).use { source ->
+                if (preview.kind == PreviewKind.Audio && preview.fileName.endsWith(".mp3", ignoreCase = true)) {
+                    source.id3Cover()?.let { return@use it }
+                }
                 val reader = MediaMetadataRetriever()
                 try {
                     reader.setDataSource(source)
@@ -66,12 +71,40 @@ private fun MediaMetadataRetriever.videoFrame(): Bitmap? {
     return frame.scale(maxOf(1, frame.width * EDGE / scale), maxOf(1, frame.height * EDGE / scale))
 }
 
+/** 部分厂商的系统解码器从 MediaDataSource 读不到 APIC，交给 Media3 解析有界的 ID3v2 标签。 */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun CoverSource.id3Cover(): Bitmap? {
+    val head = ByteArray(10)
+    if (readAt(0, head, 0, head.size) != head.size || String(head, 0, 3, Charsets.US_ASCII) != "ID3") return null
+    var payload = 0
+    for (i in 6..9) {
+        if (head[i] < 0) return null
+        payload = (payload shl 7) or head[i].toInt()
+    }
+    val length = head.size + payload
+    if (length > MAX_BYTES || length > size) return null
+    val bytes = ByteArray(length)
+    var offset = 0
+    while (offset < length) {
+        val count = readAt(offset.toLong(), bytes, offset, length - offset)
+        if (count <= 0) return null
+        offset += count
+    }
+    val fields = Id3Decoder().decode(bytes, length) ?: return null
+    for (index in 0 until fields.length()) {
+        val picture = fields[index] as? ApicFrame ?: continue
+        decodeCover(picture.pictureData)?.let { return it }
+    }
+    return null
+}
+
 private fun decodeCover(bytes: ByteArray): Bitmap? {
     if (bytes.size > MAX_BYTES) return null
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     if (options.outWidth <= 0 || options.outHeight <= 0) return null
     options.inJustDecodeBounds = false
+    options.inSampleSize = 1
     while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > EDGE) options.inSampleSize *= 2
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 }
