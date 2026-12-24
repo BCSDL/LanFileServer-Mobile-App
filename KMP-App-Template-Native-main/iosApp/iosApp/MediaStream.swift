@@ -7,7 +7,7 @@ import Security
 import UniformTypeIdentifiers
 
 /// AVPlayer 原生 HLS 不经过文件的 resourceLoader。仅向本机随机路径提供本会话的清单和数字分段。
-final class CompatibleMedia {
+final class CompatibleMedia: @unchecked Sendable {
     private let listener: NWListener
     private let session: URLSession
     private let endpoint: URL
@@ -46,10 +46,8 @@ final class CompatibleMedia {
     func open(height: Int, force: Bool, audio: Int = 0) async throws -> URL {
         var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
         parts.path = String(parts.path.dropLast("stream".count)) + "media/start"
-        parts.queryItems = (parts.queryItems ?? []) + [
-            URLQueryItem(name: "height", value: String(height)), URLQueryItem(name: "force", value: String(force)),
-            URLQueryItem(name: "audio", value: String(audio))
-        ]
+        // 保留原文件路径中的 %2B，不能让表单解码把加号当作空格。
+        parts.percentEncodedQuery = (parts.percentEncodedQuery ?? "") + "&height=\(height)&force=\(force)&audio=\(audio)"
         guard let start = parts.url else { throw MediaFailure("兼容播放地址无效") }
         let (data, response) = try await session.data(for: request(start, "POST"))
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
