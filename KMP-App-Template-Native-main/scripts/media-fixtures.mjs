@@ -56,11 +56,19 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
     if (url.pathname === '/api/ping') return done(200);
     if (url.pathname.startsWith('/api/media/')) {
         if (req.headers.authorization !== 'Bearer sample-only') return done(401);
+        if (url.pathname === '/api/media/tracks' && req.method === 'GET') {
+            if (url.searchParams.get('path') !== '/样片 #1+2.mkv') return done(400);
+            return res.end(JSON.stringify({revision: mediaId, audio: [{id:'0', label:'English'}, {id:'1', label:'中文'}],
+                subtitles: [{id:'s0', label:'中文'}]}));
+        }
         if (url.pathname === '/api/media/start' && req.method === 'POST') {
             if (url.searchParams.get('rootId') !== 'test' || !url.searchParams.get('path')?.startsWith('/样片 #1+2.')) return done(400);
             const audio = url.searchParams.get('path').endsWith('.aiff');
             res.setHeader('Content-Type', 'application/json');
-            return res.end(JSON.stringify({id: audio ? audioId : mediaId, mode: audio ? 'audio' : 'remux'}));
+            if (!audio && (url.searchParams.get('revision') !== mediaId || url.searchParams.get('audio') !== '1'
+                || url.searchParams.get('subtitle') !== 's0')) return done(400);
+            return res.end(JSON.stringify({id: audio ? audioId : mediaId, mode: audio ? 'audio' : 'video',
+                audio: audio ? 0 : 1, subtitle: audio ? '' : 's0'}));
         }
         const [, , , id, part] = url.pathname.split('/');
         console.log('HLS', req.method, part);

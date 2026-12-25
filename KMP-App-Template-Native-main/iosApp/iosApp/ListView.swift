@@ -1391,6 +1391,12 @@ private struct MediaPreview: View {
     @State private var strategy = 0
     @State private var height = 0
     @State private var relay: CompatibleMedia?
+    @State private var tracks: MediaTracks?
+    @State private var audio = ""
+    @State private var subtitle = ""
+    @State private var position: Double = 0
+    @State private var shouldPlay = true
+    @State private var restoring = false
     @State private var opening: Task<Void, Never>?
     @State private var speed: Float = 1
     @State private var mode = "原片"
@@ -1409,6 +1415,16 @@ private struct MediaPreview: View {
                 Text("原片").tag(1)
                 Text("兼容").tag(2)
             }.pickerStyle(.segmented).padding(.horizontal)
+            if let tracks, strategy != 1, tracks.audio.count > 1 || !tracks.subtitles.isEmpty {
+                HStack(spacing: 16) {
+                    if tracks.audio.count > 1 {
+                        trackMenu("音轨", "speaker.wave.2", "默认音轨", tracks.audio, $audio)
+                    }
+                    if !tracks.subtitles.isEmpty {
+                        trackMenu("字幕", "captions.bubble", "关闭字幕", tracks.subtitles, $subtitle)
+                    }
+                }.padding(.horizontal)
+            }
             HStack {
                 Text(mode).font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -1441,8 +1457,14 @@ private struct MediaPreview: View {
             }
             }
         }
-        .onChange(of: strategy) { _ in start() }
-        .onChange(of: height) { _ in start() }
+        .task {
+            guard let url = URL(string: preview.streamUrl),
+                  let probe = try? CompatibleMedia(url: url, token: preview.bearerToken,
+                                                   fingerprint: preview.certificateFingerprint) else { return }
+            defer { probe.stop() }
+            if let result = try? await probe.tracks(), !Task.isCancelled { tracks = result }
+        }
+        .onChange(of: "\(strategy):\(height):\(audio):\(subtitle)") { _ in start() }
         .onChange(of: speed) { value in
             player?.defaultRate = value
             if player?.timeControlStatus == .playing { player?.rate = value }
@@ -1459,11 +1481,24 @@ private struct MediaPreview: View {
         }
     }
 
+    private func trackMenu(_ title: String, _ icon: String, _ empty: String,
+                           _ choices: [MediaTracks.Track], _ selected: Binding<String>) -> some View {
+        Menu {
+            Picker(title, selection: selected) {
+                Text(empty).tag("")
+                ForEach(choices) { Text($0.label).tag($0.id) }
+            }
+        } label: {
+            Label(choices.first { $0.id == selected.wrappedValue }?.label ?? empty, systemImage: icon)
+                .font(.subheadline).lineLimit(1).frame(maxWidth: .infinity)
+        }.accessibilityLabel(title)
+    }
+
     private func start() {
         stop()
         errorMessage = nil
-        if strategy == 2 || (strategy == 0 && height > 0) {
-            startCompatible(force: true)
+        if strategy == 2 || (strategy == 0 && (height > 0 || !audio.isEmpty || !subtitle.isEmpty)) {
+            startCompatible(force: strategy == 2 || height > 0)
             return
         }
         mode = "原片"
@@ -1486,7 +1521,8 @@ private struct MediaPreview: View {
                 guard let endpoint = URL(string: preview.streamUrl) else { throw MediaFailure("播放地址无效") }
                 let bridge = try CompatibleMedia(url: endpoint, token: preview.bearerToken, fingerprint: preview.certificateFingerprint)
                 relay = bridge
-                let localURL = try await bridge.open(height: height, force: force)
+                let localURL = try await bridge.open(height: height, force: force, audio: Int(audio),
+                                                     subtitle: subtitle, revision: tracks?.revision ?? "")
                 guard !Task.isCancelled, relay === bridge else { bridge.stop(); return }
                 mode = bridge.mode == "remux" ? "无损转封装" : (bridge.mode == "audio" ? "音轨转换" : "视频转码")
                 play(AVPlayerItem(url: localURL))
@@ -1502,14 +1538,23 @@ private struct MediaPreview: View {
             let next = AVPlayer(playerItem: item)
             next.defaultRate = speed
             player = next
-            observation = item.observe(\.status, options: [.initial, .new]) { item, _ in
+            restoring = true
+            observation = item.observe(\.status, options: [.initial, .new]) { [weak next] item, _ in
                 DispatchQueue.main.async {
-                    if self.player?.currentItem === item && item.status == .failed { self.fail(item.error) }
+                    guard let next, self.player?.currentItem === item else { return }
+                    if item.status == .failed { self.fail(item.error); return }
+                    guard item.status == .readyToPlay, self.restoring else { return }
+                    if self.position > 0 {
+                        next.seek(to: CMTime(seconds: self.position, preferredTimescale: 600),
+                                  toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                            DispatchQueue.main.async { self.resume(next) }
+                        }
+                    } else { self.resume(next) }
                 }
             }
             playback = next.observe(\.timeControlStatus, options: [.new]) { current, _ in
                 DispatchQueue.main.async {
-                    guard self.player === current else { return }
+                    guard self.player === current, !self.restoring else { return }
                     if current.timeControlStatus == .waitingToPlayAtSpecifiedRate {
                         self.watch(current)
                     } else if current.timeControlStatus == .playing || current.currentItem?.status == .readyToPlay {
@@ -1519,7 +1564,14 @@ private struct MediaPreview: View {
                 }
             }
             watch(next)
-            next.play()
+    }
+
+    private func resume(_ current: AVPlayer) {
+        guard player === current else { return }
+        restoring = false
+        watchdog?.cancel()
+        buffering = false
+        if shouldPlay { current.play() }
     }
 
     private func watch(_ current: AVPlayer) {
@@ -1543,6 +1595,13 @@ private struct MediaPreview: View {
     }
 
     private func stop() {
+        if !restoring, let player, player.currentItem?.status == .readyToPlay {
+            let seconds = player.currentTime().seconds
+            if seconds.isFinite {
+                position = max(0, seconds)
+                shouldPlay = player.timeControlStatus != .paused
+            }
+        }
         watchdog?.cancel()
         watchdog = nil
         observation?.invalidate()

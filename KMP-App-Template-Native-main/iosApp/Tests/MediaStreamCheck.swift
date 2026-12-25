@@ -24,7 +24,15 @@ struct MediaStreamCheck {
         for ext in ["mkv", "aiff"] {
             let relay = try CompatibleMedia(url: URL(string: url + ext)!, token: "sample-only", fingerprint: pin)
             defer { relay.stop() }
-            let local = try await relay.open(height: 0, force: false)
+            let local: URL
+            if ext == "mkv" {
+                let tracks = try await relay.tracks()
+                precondition(tracks.audio.map(\.id) == ["0", "1"] && tracks.subtitles.first?.id == "s0")
+                local = try await relay.open(height: 0, force: false, audio: 1,
+                                             subtitle: "s0", revision: tracks.revision)
+            } else {
+                local = try await relay.open(height: 0, force: false)
+            }
             guard local.host == "127.0.0.1", !local.absoluteString.contains("sample-only") else {
                 throw MediaFailure("Unexpected relay URI")
             }

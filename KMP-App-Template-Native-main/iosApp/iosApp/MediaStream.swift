@@ -6,6 +6,16 @@ import Network
 import Security
 import UniformTypeIdentifiers
 
+struct MediaTracks: Decodable {
+    struct Track: Decodable, Identifiable {
+        let id: String
+        let label: String
+    }
+    let revision: String
+    let audio: [Track]
+    let subtitles: [Track]
+}
+
 /// AVPlayer 原生 HLS 不经过文件的 resourceLoader。仅向本机随机路径提供本会话的清单和数字分段。
 final class CompatibleMedia: @unchecked Sendable {
     private let listener: NWListener
@@ -43,11 +53,29 @@ final class CompatibleMedia: @unchecked Sendable {
         return req
     }
 
-    func open(height: Int, force: Bool, audio: Int = 0) async throws -> URL {
+    func tracks() async throws -> MediaTracks {
+        guard var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { throw MediaFailure("地址无效") }
+        parts.path = String(parts.path.dropLast("stream".count)) + "media/tracks"
+        guard let url = parts.url else { throw MediaFailure("轨道地址无效") }
+        let (data, response) = try await session.data(for: request(url, "GET"))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw MediaFailure("无法获取轨道") }
+        return try JSONDecoder().decode(MediaTracks.self, from: data)
+    }
+
+    func open(height: Int, force: Bool, audio: Int? = nil, subtitle: String = "", revision: String = "") async throws -> URL {
         var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
         parts.path = String(parts.path.dropLast("stream".count)) + "media/start"
         // 保留原文件路径中的 %2B，不能让表单解码把加号当作空格。
-        parts.percentEncodedQuery = (parts.percentEncodedQuery ?? "") + "&height=\(height)&force=\(force)&audio=\(audio)"
+        var options = "&height=\(height)&force=\(force)"
+        if let audio { options += "&audio=\(audio)" }
+        if !subtitle.isEmpty || audio != nil {
+            guard revision.count == 32, revision.allSatisfy({ $0.isHexDigit }),
+                  subtitle.isEmpty || subtitle.range(of: #"^[sf][0-9a-f]{1,32}$"#, options: .regularExpression) != nil else {
+                throw MediaFailure("请重新加载轨道")
+            }
+            options += "&revision=\(revision)&subtitle=\(subtitle)"
+        }
+        parts.percentEncodedQuery = (parts.percentEncodedQuery ?? "") + options
         guard let start = parts.url else { throw MediaFailure("兼容播放地址无效") }
         let (data, response) = try await session.data(for: request(start, "POST"))
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -56,11 +84,16 @@ final class CompatibleMedia: @unchecked Sendable {
             case 401, 403: throw MediaFailure("配对失效或没有读取权限")
             case 429: throw MediaFailure("服务器正在处理其他媒体，请稍后再试")
             case 404, 503: throw MediaFailure("服务器未启用兼容播放，可下载原文件")
+            case 409: throw MediaFailure("文件或轨道已变化，请重新打开")
+            case 400, 422: throw MediaFailure("无法使用所选轨道，请换一条或关闭字幕")
             default: throw MediaFailure("服务器无法转换此媒体（\(code)）")
             }
         }
-        struct Info: Decodable { let id: String; let mode: String }
+        struct Info: Decodable { let id: String; let mode: String; let audio: Int?; let subtitle: String? }
         let result = try JSONDecoder().decode(Info.self, from: data)
+        guard (audio == nil || result.audio == audio), subtitle.isEmpty || result.subtitle == subtitle else {
+            throw MediaFailure("服务端没有确认所选轨道")
+        }
         guard result.id.count == 32, result.id.allSatisfy({ $0.isHexDigit }) else { throw MediaFailure("会话无效") }
         parts.query = nil
         parts.path = String(parts.path.dropLast(5)) + result.id
