@@ -23,7 +23,16 @@ struct MediaStreamCheck {
         precondition(running.resumeRate(after: .playing, position: 4, duration: 10) == nil)
         precondition(running.resumeRate(after: .paused, position: 10, duration: 10) == nil)
         precondition(running.resumeRate(after: .paused, position: .nan, duration: 10) == nil)
-        log("FULLSCREEN PLAYBACK STATE PASS")
+        let buffered = [CMTimeRange(start: .zero, duration: CMTime(value: 5, timescale: 1)),
+                        CMTimeRange(start: CMTime(value: 8, timescale: 1), duration: CMTime(value: 2, timescale: 1))]
+        precondition(running.canContinueImmediately(empty: false, position: 4, ranges: buffered))
+        precondition(!running.canContinueImmediately(empty: true, position: 4, ranges: buffered))
+        precondition(!running.canContinueImmediately(empty: false, position: 5, ranges: buffered))
+        precondition(!running.canContinueImmediately(empty: false, position: 7, ranges: buffered))
+        precondition(!running.canContinueImmediately(empty: false, position: 4, ranges: []))
+        precondition(!stopped.canContinueImmediately(empty: false, position: 4, ranges: buffered))
+        precondition(!loading.canContinueImmediately(empty: false, position: 4, ranges: buffered))
+        log("FULLSCREEN PLAYBACK STATE AND BUFFER PASS")
         let pin = CommandLine.arguments[1]
         let url = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2."
         func makeStream(_ ext: String, token: String = "sample-only", badPin: Bool = false) throws -> MediaStream {

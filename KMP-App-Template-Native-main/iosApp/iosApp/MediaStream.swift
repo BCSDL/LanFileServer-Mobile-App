@@ -9,8 +9,10 @@ import UniformTypeIdentifiers
 /// 只补偿退出全屏时播放器产生的暂停，不改变用户主动暂停或正在播放的状态。
 struct FullscreenPlayback {
     private let rate: Float
+    private let wasPlaying: Bool
 
     init(status: AVPlayer.TimeControlStatus, rate: Float, defaultRate: Float) {
+        self.wasPlaying = status == .playing
         self.rate = status == .paused ? 0 : (rate > 0 ? rate : defaultRate)
     }
 
@@ -18,6 +20,29 @@ struct FullscreenPlayback {
         guard rate > 0, status == .paused, position.isFinite,
               !duration.isFinite || position < duration else { return nil }
         return rate
+    }
+
+    /// Only bypass AVPlayer's startup wait for a running stream with data at the playhead.
+    func canContinueImmediately(empty: Bool, position: Double, ranges: [CMTimeRange]) -> Bool {
+        guard wasPlaying, !empty, position.isFinite else { return false }
+        return ranges.contains { range in
+            let end = CMTimeRangeGetEnd(range).seconds
+            return range.start.seconds <= position && position < end
+        }
+    }
+
+    @MainActor
+    func resume(_ player: AVPlayer, item: AVPlayerItem, allowBuffering: Bool) {
+        guard player.currentItem === item, item.status == .readyToPlay else { return }
+        let position = player.currentTime().seconds
+        guard let rate = resumeRate(after: player.timeControlStatus, position: position,
+                                    duration: item.duration.seconds) else { return }
+        if canContinueImmediately(empty: item.isPlaybackBufferEmpty, position: position,
+                                  ranges: item.loadedTimeRanges.map(\.timeRangeValue)) {
+            player.playImmediately(atRate: rate)
+        } else if allowBuffering {
+            player.rate = rate
+        }
     }
 }
 

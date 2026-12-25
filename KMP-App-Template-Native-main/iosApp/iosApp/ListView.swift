@@ -1944,20 +1944,20 @@ private struct InlineVideo: UIViewControllerRepresentable {
             guard let player = controller.player, let item = player.currentItem else { return }
             let snapshot = FullscreenPlayback(status: player.timeControlStatus, rate: player.rate,
                                               defaultRate: player.defaultRate)
-            transition.animate(alongsideTransition: nil) { [weak controller, weak player, weak item] context in
-                guard !context.isCancelled else { return }
-                // AVKit finishes restoring the inline controls on the main run loop.
-                DispatchQueue.main.async {
-                    guard let controller, let player, let item,
-                          controller.player === player, player.currentItem === item,
-                          controller.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
-                          item.status == .readyToPlay,
-                          let rate = snapshot.resumeRate(after: player.timeControlStatus,
-                                                         position: player.currentTime().seconds,
-                                                         duration: item.duration.seconds) else { return }
-                    player.rate = rate
-                }
+            let resume: @MainActor (Bool) -> Void = { [weak controller, weak player, weak item] allowBuffering in
+                guard let controller, let player, let item, controller.player === player,
+                      controller.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive else { return }
+                snapshot.resume(player, item: item, allowBuffering: allowBuffering)
             }
+            // A button dismissal can pause at the start. A swipe can still be cancelled.
+            transition.animate(alongsideTransition: { context in
+                if !context.isInteractive && !context.isCancelled { resume(false) }
+            }, completion: { context in
+                guard !context.isCancelled else { return }
+                resume(true)
+                // Some AVKit versions pause when handing the controls back on the next run loop.
+                DispatchQueue.main.async { resume(true) }
+            })
         }
 
         private var protection: UIHostingController<AnyView>?
@@ -2130,10 +2130,19 @@ private struct MediaPreview: View {
 
     private func watch(_ current: AVPlayer) {
         watchdog?.cancel()
-        buffering = true
+        let debounce: UInt64 = closeVideo != nil && !restoring ? 250_000_000 : 0
+        if debounce == 0 { buffering = true }
         watchdog = Task { @MainActor in
-            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
-            guard player === current, buffering, current.timeControlStatus != .playing else { return }
+            if debounce > 0 {
+                // A short AVKit rate evaluation during fullscreen exit isn't a network stall.
+                do { try await Task.sleep(nanoseconds: debounce) } catch { return }
+                guard !Task.isCancelled, player === current,
+                      current.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+                buffering = true
+            }
+            do { try await Task.sleep(nanoseconds: 20_000_000_000 - debounce) } catch { return }
+            guard !Task.isCancelled, player === current, buffering,
+                  restoring || current.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
             fail(URLError(.timedOut))
         }
     }
