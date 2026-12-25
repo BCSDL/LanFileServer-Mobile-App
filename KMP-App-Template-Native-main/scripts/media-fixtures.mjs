@@ -162,8 +162,56 @@ if (process.argv.includes('--apple') || process.argv.includes('--split')) {
         return Buffer.concat([head, body]);
     };
     const chunks = [];
+    const packed = process.argv.includes('--apple');
+    const start = bytes.indexOf('mdat') - 4;
+    const index = start + bytes.readUInt32BE(start);
+    if (start < 0 || bytes.toString('ascii', index + 4, index + 8) !== 'moov') throw Error('Expected tail index');
+    const ftyp = bytes.subarray(0, bytes.readUInt32BE(0));
+    const payload = ftyp.length + 16;
+    // Repack whole samples only. The video chunk covering the black interval holds
+    // 749 frames at 60 Hz, while the corresponding audio is in short chunks 5.65 GB away.
+    function packedTables(begin, end, videoTrack) {
+        const tables = {};
+        for (let p = begin; p < end;) {
+            const size = bytes.readUInt32BE(p);
+            if (size < 8 || p + size > end) throw Error('Bad synthetic table');
+            tables[bytes.toString('ascii', p + 4, p + 8)] = p;
+            p += size;
+        }
+        const { stsc, stco, stsz } = tables;
+        const num = p => bytes.readUInt32BE(p);
+        const samples = [], count = num(stsz + 16);
+        if (num(stsz + 12) !== 0) throw Error('Expected variable sample sizes');
+        for (let i = 0, run = 0; i < num(stco + 12); ++i) {
+            if (run + 1 < num(stsc + 12) && num(stsc + 28 + run * 12) === i + 1) ++run;
+            let pos = num(stco + 16 + i * 4);
+            for (let j = 0; j < num(stsc + 20 + run * 12); ++j) {
+                const size = num(stsz + 20 + samples.length * 4);
+                samples.push(bytes.subarray(pos, pos + size));
+                pos += size;
+            }
+        }
+        if (samples.length !== count) throw Error('Incomplete samples');
+        let offset = payload + (videoTrack ? far : 0);
+        chunks.push([offset, Buffer.concat(samples)]);
+        const offsets = [], runs = [];
+        for (let i = 0, last = 0; i < count;) {
+            const n = Math.min(count - i, videoTrack ? (i === 1260 ? 749 : 12) : 8);
+            if (n !== last) runs.push([offsets.length + 1, n, 1]);
+            last = n;
+            offsets.push(offset);
+            for (let j = 0; j < n; j++) offset += samples[i++].length;
+        }
+        const a = Buffer.alloc(8 + offsets.length * 8);
+        a.writeUInt32BE(offsets.length, 4);
+        offsets.forEach((v, i) => a.writeBigUInt64BE(BigInt(v), 8 + 8 * i));
+        const b = Buffer.alloc(8 + runs.length * 12);
+        b.writeUInt32BE(runs.length, 4);
+        runs.flat().forEach((v, i) => b.writeUInt32BE(v, 8 + 4 * i));
+        return { stsc: box('stsc', b), stco: box('co64', a) };
+    }
     let shifted = false;
-    function rewrite(begin, end, videoTrack = false) {
+    function rewrite(begin, end, videoTrack = false, tables = {}) {
         const parts = [];
         for (let p = begin; p < end;) {
             const size = bytes.readUInt32BE(p);
@@ -171,7 +219,11 @@ if (process.argv.includes('--apple') || process.argv.includes('--split')) {
             const name = bytes.toString('ascii', p + 4, p + 8);
             if (name === 'hdlr') videoTrack = bytes.toString('ascii', p + 16, p + 20) === 'vide';
             if (['moov','trak','mdia','minf','stbl'].includes(name)) {
-                parts.push(box(name, rewrite(p + 8, p + size, videoTrack)));
+                const replacement = packed && name === 'stbl' ? packedTables(p + 8, p + size, videoTrack) : {};
+                parts.push(box(name, rewrite(p + 8, p + size, videoTrack, replacement)));
+            } else if (tables[name]) {
+                parts.push(tables[name]);
+                shifted = true;
             } else if (name === 'stco' && videoTrack) {
                 const count = bytes.readUInt32BE(p + 12);
                 const table = Buffer.alloc(8 + count * 8);
@@ -189,21 +241,34 @@ if (process.argv.includes('--apple') || process.argv.includes('--split')) {
         }
         return Buffer.concat(parts);
     }
-    const start = bytes.indexOf('mdat') - 4;
-    const index = start + bytes.readUInt32BE(start);
-    if (start < 0 || bytes.toString('ascii', index + 4, index + 8) !== 'moov') throw Error('Expected tail index');
     const moov = rewrite(index, bytes.length);
     if (!shifted) throw Error('Missing video offsets');
-    chunks.push([0, bytes.subarray(0, index)]);
-    for (let offset = index; offset < far + start;) {
-        const filler = Buffer.alloc(8);
-        const size = Math.min(3 * 1024 ** 3, far + start - offset);
-        filler.writeUInt32BE(size);
-        filler.write('free', 4);
-        chunks.push([offset, filler]);
-        offset += size;
+    if (packed) {
+        const mdat = Buffer.alloc(16);
+        mdat.writeUInt32BE(1);
+        mdat.write('mdat', 4);
+        mdat.writeBigUInt64BE(BigInt(far + index - ftyp.length), 8);
+        const header = Buffer.concat([ftyp, mdat]);
+        chunks.push([0, header], [far + index, moov]);
+        chunks.sort(([a], [b]) => a - b);
+        if (chunks.length !== 4 || chunks[2][0] + chunks[2][1].length > far + index) throw Error('Bad layout');
+        if (process.env.MEDIA_CHECK_DIR) {
+            for (const [name, content] of Object.entries({
+                header, moov, audio: chunks[1][1], video: chunks[2][1], original: bytes, length: String(far + index + moov.length),
+            })) writeFileSync(join(process.env.MEDIA_CHECK_DIR, name), content);
+        }
+    } else {
+        chunks.push([0, bytes.subarray(0, index)]);
+        for (let offset = index; offset < far + start;) {
+            const filler = Buffer.alloc(8);
+            const size = Math.min(3 * 1024 ** 3, far + start - offset);
+            filler.writeUInt32BE(size);
+            filler.write('free', 4);
+            chunks.push([offset, filler]);
+            offset += size;
+        }
+        chunks.push([far + start, bytes.subarray(start, index)], [far + index, moov]);
     }
-    chunks.push([far + start, bytes.subarray(start, index)], [far + index, moov]);
     function* range(first, last) {
         for (const [pos, body] of chunks) {
             if (first > last) break;

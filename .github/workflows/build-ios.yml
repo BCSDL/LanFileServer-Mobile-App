@@ -24,8 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           xcrun swiftc -swift-version 5 -parse-as-library iosApp/iosApp/MediaStream.swift \
+            iosApp/iosApp/InterleavedMP4.swift \
             iosApp/Tests/MediaStreamCheck.swift -o "$RUNNER_TEMP/media-check"
           command -v ffmpeg || brew install ffmpeg
+          export MEDIA_CHECK_DIR="$(mktemp -d)"
           node scripts/media-fixtures.mjs --apple > "$RUNNER_TEMP/ranges.log" &
           server=$!
           trap 'kill "$server" 2>/dev/null || true; tail -n +2 "$RUNNER_TEMP/ranges.log" | tail -n 50' EXIT
@@ -37,6 +39,15 @@ jobs:
           pin=$(awk '/^READY / {print $2}' "$RUNNER_TEMP/ranges.log")
           test "${#pin}" = 64
           "$RUNNER_TEMP/media-check" "$pin"
+          for track in v a; do
+            for clip in original interleaved.mp4; do
+              ffprobe -v error -select_streams "$track" -show_packets -show_data_hash sha256 \
+                -show_entries packet=pts,dts,duration,size,flags,data_hash -of compact \
+                "$MEDIA_CHECK_DIR/$clip" > "$MEDIA_CHECK_DIR/$clip.packets"
+            done
+            test -s "$MEDIA_CHECK_DIR/original.packets"
+            cmp "$MEDIA_CHECK_DIR/original.packets" "$MEDIA_CHECK_DIR/interleaved.mp4.packets"
+          done
           grep -q '^mp4 206 ' "$RUNNER_TEMP/ranges.log"
           grep -q '^mov 206 ' "$RUNNER_TEMP/ranges.log"
           grep -q '^mp3 206 ' "$RUNNER_TEMP/ranges.log"

@@ -64,6 +64,43 @@ struct MediaStreamCheck {
         log("CLOCK FREEZE / PAUSE / SEEK / BOUNDED RECOVERY PASS")
     }
 
+    static func checkVirtualFile() throws {
+        guard let path = ProcessInfo.processInfo.environment["MEDIA_CHECK_DIR"] else { return }
+        let dir = URL(fileURLWithPath: path)
+        func load(_ name: String) throws -> Data {
+            try Data(contentsOf: dir.appendingPathComponent(name))
+        }
+        let bytes = try load("header"), moov = try load("moov")
+        let tracks = [try load("audio"), try load("video")]
+        let sourceStarts: [Int64] = [Int64(bytes.count), 5_651_129_711 + Int64(bytes.count)]
+        guard let total = Int64(String(decoding: try load("length"), as: UTF8.self)),
+              let h = InterleavedMP4.Header(bytes, length: total) else { throw MediaFailure("Missing header") }
+        let layout = try InterleavedMP4(header: h, moov: moov)
+        var result = Data()
+        var consumed = [0, 0]
+        while result.count < layout.length {
+            switch layout.slice(at: Int64(result.count), limit: 4093) {
+            case .metadata(let part): result.append(part)
+            case .source(let pos, let count):
+                let i = pos < sourceStarts[1] ? 0 : 1
+                let start = Int(pos - sourceStarts[i])
+                precondition(start == consumed[i] && count > 0)
+                result.append(tracks[i][start..<start+Int(count)])
+                consumed[i] += Int(count)
+            }
+        }
+        precondition(consumed == tracks.map(\.count))
+        try result.write(to: dir.appendingPathComponent("interleaved.mp4"))
+        for (name, distance) in [("stsc", 12), ("co64", 12), ("stts", 12), ("stsz", 8)] {
+            var invalid = moov
+            guard let pos = invalid.range(of: Data(name.utf8))?.lowerBound else { throw MediaFailure(name) }
+            invalid[pos + distance] = 255
+            precondition((try? InterleavedMP4(header: h, moov: invalid)) == nil)
+        }
+        precondition((try? InterleavedMP4(header: h, moov: Data(moov.dropLast()))) == nil)
+        log("INTERLEAVED INDEX AND SOURCE BYTES PASS")
+    }
+
     @MainActor
     static func checkBlack(_ url: String, pin: String) async throws {
         let session = VideoPlayback()
@@ -79,6 +116,7 @@ struct MediaStreamCheck {
         guard issue == nil, player.currentTime().seconds > 0 else {
             throw MediaFailure(issue ?? "Tail index video could not start")
         }
+        guard session.usesInterleavedIndex else { throw MediaFailure("Synthetic index was not activated") }
         for rate: Float in [1, 2] {
             player.pause()
             await player.seek(to: CMTime(seconds: 20, preferredTimescale: 600),
@@ -86,9 +124,14 @@ struct MediaStreamCheck {
             try await Task.sleep(nanoseconds: 2_000_000_000)
             precondition(player.rate == 0 && abs(player.currentTime().seconds - 20) < 0.1)
             player.playImmediately(atRate: rate)
+            var last = 20.0, stationary = 0
             for _ in 0..<90 {
                 try await Task.sleep(nanoseconds: 250_000_000)
-                if issue != nil || player.currentTime().seconds >= 35 { break }
+                let now = player.currentTime().seconds
+                stationary = now >= 21 && now - last < 0.04 ? stationary + 1 : 0
+                guard stationary < 3 else { throw MediaFailure("Black interval stalled at \(now)") }
+                last = now
+                if issue != nil || now >= 35 { break }
             }
             guard issue == nil, player.rate == rate, player.currentTime().seconds >= 35 else {
                 throw MediaFailure(issue ?? "Playback stopped inside black interval at \(player.currentTime().seconds)")
@@ -99,6 +142,7 @@ struct MediaStreamCheck {
 
     @MainActor
     static func main() async throws {
+        try checkVirtualFile()
         DispatchQueue.global().asyncAfter(deadline: .now() + 270) {
             log("Media verification timed out")
             exit(1)

@@ -56,6 +56,7 @@ final class VideoPlayback {
 
     var onFailure: ((String) -> Void)?
     private var stream: MediaStream?
+    var usesInterleavedIndex: Bool { stream?.usesInterleavedIndex == true }
     private var status: NSKeyValueObservation?
     private var control: NSKeyValueObservation?
     private var failed: NSObjectProtocol?
@@ -453,6 +454,8 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         let end: Int64?
         var received: Int64 = 0
         var expected: Int64 = 0
+        var probe: Data?
+        var header: InterleavedMP4.Header?
         var retries = 0
 
         init(_ loading: AVAssetResourceLoadingRequest, start: Int64, end: Int64?) {
@@ -470,6 +473,11 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private var session: URLSession?
     private var reads: [URLSessionTask: Read] = [:]
     private var length: Int64?
+    private var layout: InterleavedMP4?
+    private var layoutUndecided: Bool
+    private var detecting: AVAssetResourceLoadingRequest?
+    private var waiting: [AVAssetResourceLoadingRequest] = []
+    var usesInterleavedIndex: Bool { queue.sync { layout != nil } }
     private var etag: String?
     private var failure: String?
     private var delivered: Int64 = 0
@@ -507,6 +515,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         remaining = coverOnly ? 8 * 1024 * 1024 : nil
         prefetchEnabled = readAhead && !coverOnly
         let ext = (fileName as NSString).pathExtension.lowercased()
+        layoutUndecided = readAhead && !coverOnly && ext == "mp4"
         // 每次重试使用独立的虚拟资源，避免复用上一次已取消的读取。
         let local = URL(string: "lanmedia://preview/")!.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
         asset = AVURLAsset(url: local)
@@ -538,11 +547,14 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         asset.resourceLoader.setDelegate(nil, queue: nil)
         queue.async {
             // 取消网络任务前，向 AVFoundation 结束仍由本读取器持有的请求。
-            let unfinished = self.pending + self.reads.values.map(\.loading)
+            let unfinished = self.pending + self.reads.values.map(\.loading) + self.waiting + [self.detecting].compactMap { $0 }
             for loading in unfinished where !loading.isCancelled && !loading.isFinished {
                 loading.finishLoading(with: URLError(.cancelled))
             }
             self.reads.removeAll()
+            self.waiting.removeAll()
+            self.detecting = nil
+            self.layout = nil
             self.pending.removeAll()
             self.nextTurn.removeAll()
             self.scratchAllowed = false
@@ -569,19 +581,26 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loading: AVAssetResourceLoadingRequest) -> Bool {
         guard let session, loading.request.url == asset.url else { return false }
+        if detecting != nil {
+            waiting.append(loading)
+            return true
+        }
         let start: Int64
         var end: Int64?
         if loading.contentInformationRequest != nil {
             // 探测只需总长度、媒体类型和分段能力，不把前两个字节当成播放数据。
             start = 0
             end = 1
+            if layoutUndecided { detecting = loading }
         } else if let data = loading.dataRequest {
+            // 一旦开始按原偏移交付，本次会话不能中途更换布局。
+            layoutUndecided = false
             start = max(data.currentOffset, data.requestedOffset)
             let (limit, overflow) = data.requestedOffset.addingReportingOverflow(Int64(data.requestedLength))
             guard start >= 0, data.requestsAllDataToEndOfResource || (!overflow && limit > start) else {
                 return false
             }
-            if let length, start >= length {
+            if let length, start >= (layout?.length ?? length) {
                 loading.finishLoading()
                 return true
             }
@@ -625,6 +644,8 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loading: AVAssetResourceLoadingRequest) {
         nextTurn.removeValue(forKey: ObjectIdentifier(loading))
         pending.removeAll { $0 === loading }
+        waiting.removeAll { $0 === loading }
+        defer { endDetection(loading) }
         if let length { pump(length) }
         guard let task = reads.first(where: { $0.value.loading === loading })?.key else { return }
         reads.removeValue(forKey: task)
@@ -682,7 +703,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private func dropUnusedPrefetch(_ window: Window) -> Bool {
         guard prefetchEnabled, !pending.contains(where: { loading in
             guard let data = loading.dataRequest else { return false }
-            let offset = max(data.currentOffset, data.requestedOffset)
+            guard let offset = sourceOffset(max(data.currentOffset, data.requestedOffset)) else { return false }
             return window.start <= offset && offset < window.limit
         }) else { return false }
         prefetchEnabled = false
@@ -701,12 +722,20 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         monitor.resume()
     }
 
+    private func sourceOffset(_ cursor: Int64) -> Int64? {
+        guard let layout else { return cursor }
+        guard cursor < layout.length, case let .source(offset, _) = layout.slice(at: cursor, limit: 1) else {
+            return nil
+        }
+        return offset
+    }
+
     // 先保护所有仍在消费的请求，再处理本轮最新请求，避免两个读头互相取消网络任务。
     private func demandedWindows() -> Set<ObjectIdentifier> {
         var ids = Set<ObjectIdentifier>()
         for loading in pending {
             guard let data = loading.dataRequest else { continue }
-            let cursor = max(data.currentOffset, data.requestedOffset)
+            guard let cursor = sourceOffset(max(data.currentOffset, data.requestedOffset)) else { continue }
             if let hit = windows.first(where: { $0.start <= cursor && cursor < $0.limit }) {
                 ids.insert(ObjectIdentifier(hit))
             }
@@ -810,14 +839,12 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         var deferred = false
         for loading in pending.reversed() {
             guard let data = loading.dataRequest else { continue }
-            let end = data.requestsAllDataToEndOfResource ? total :
-                min(total, data.requestedOffset + Int64(data.requestedLength))
+            let logicalLength = layout?.length ?? total
+            let end = data.requestsAllDataToEndOfResource ? logicalLength :
+                min(logicalLength, data.requestedOffset + Int64(data.requestedLength))
             var cursor = max(data.currentOffset, data.requestedOffset)
             let key = ObjectIdentifier(loading)
             if let deadline = nextTurn[key], ProcessInfo.processInfo.systemUptime < deadline {
-                if let hit = windows.first(where: { $0.start <= cursor && cursor < $0.limit }) {
-                    needed.insert(ObjectIdentifier(hit))
-                }
                 continueReplay(total)
                 continue
             }
@@ -830,17 +857,28 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             var budget: Int64 = pace ? 64 * 1024 : 192 * 1024
             while cursor < end {
                 if budget == 0 || loading.isCancelled || loading.isFinished { break }
-                guard let hit = window(at: cursor, total: total, keeping: needed) else {
+                let limit = min(budget, end - cursor)
+                let part = layout?.slice(at: cursor, limit: limit) ?? .source(cursor, limit)
+                if case let .metadata(bytes) = part {
+                    data.respond(with: bytes)
+                    let count = Int64(bytes.count)
+                    delivered &+= count
+                    budget -= count
+                    cursor += count
+                    continue
+                }
+                guard case let .source(physical, available) = part,
+                      let hit = window(at: physical, total: total, keeping: needed) else {
                     deferred = true
                     break
                 }
-                if cursor >= hit.next {
+                if physical >= hit.next {
                     needed.insert(ObjectIdentifier(hit))
                     break
                 }
-                let count = min(budget, min(end, hit.next) - cursor)
+                let count = min(available, hit.next - physical)
                 budget -= count
-                let offset = Int(cursor - hit.start)
+                let offset = Int(physical - hit.start)
                 let indices = offset..<(offset + Int(count))
                 // 已完整接收的块不再追加数据，可以直接交付切片。
                 if hit.next == hit.limit {
@@ -993,13 +1031,8 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             return
         }
         do {
-            let (total, expected) = try validate(http, start: read.start, end: read.end)
+            let (_, expected) = try validate(http, start: read.start, end: read.end)
             read.expected = expected
-            if let info = read.loading.contentInformationRequest {
-                info.contentType = contentType
-                info.contentLength = total
-                info.isByteRangeAccessSupported = true
-            }
             completionHandler(.allow)
         } catch {
             finish(dataTask, error: error)
@@ -1024,6 +1057,10 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             return
         }
         read.received += Int64(data.count)
+        if read.probe != nil {
+            read.probe?.append(data)
+            return
+        }
         delivered &+= Int64(data.count)
         if read.loading.contentInformationRequest == nil { read.loading.dataRequest?.respond(with: data) }
     }
@@ -1044,14 +1081,56 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         finish(task, error: error)
     }
 
+    // 首次响应确认版本后再探测。AVFoundation 的并发请求必须看到同一份长度和索引。
+    private func probeLayout(_ read: Read, total: Int64) -> Bool {
+        guard detecting === read.loading, let session, let etag, !etag.isEmpty,
+              !etag.hasPrefix("W/"), total > 4_294_967_295 else { return false }
+        let next: Read
+        if let bytes = read.probe {
+            if let header = read.header {
+                layout = try? InterleavedMP4(header: header, moov: bytes)
+                return false
+            }
+            guard let header = InterleavedMP4.Header(bytes, length: total) else { return false }
+            next = Read(read.loading, start: header.indexStart, end: total - 1)
+            next.header = header
+        } else {
+            next = Read(read.loading, start: 0, end: 63)
+        }
+        next.probe = Data()
+        startRead(next, session)
+        return true
+    }
+
+    private func endDetection(_ loading: AVAssetResourceLoadingRequest) {
+        guard detecting === loading else { return }
+        detecting = nil
+        layoutUndecided = false
+        let delayed = waiting
+        waiting.removeAll()
+        for item in delayed where !item.isCancelled && !item.isFinished {
+            if !resourceLoader(asset.resourceLoader, shouldWaitForLoadingOfRequestedResource: item) {
+                item.finishLoading(with: URLError(.badURL))
+            }
+        }
+    }
+
     private func finish(_ task: URLSessionTask, error: Error?) {
-        guard let read = reads.removeValue(forKey: task), !read.loading.isCancelled else { return }
+        guard let read = reads.removeValue(forKey: task) else { return }
+        guard !read.loading.isCancelled else { return endDetection(read.loading) }
         if let error = error ?? (read.received != read.expected ? URLError(.networkConnectionLost) : nil) {
             failure = MediaFailure.describe(error)
             read.loading.finishLoading(with: error)
         } else {
+            if let info = read.loading.contentInformationRequest, let total = length {
+                if probeLayout(read, total: total) { return }
+                info.contentType = contentType
+                info.contentLength = layout?.length ?? total
+                info.isByteRangeAccessSupported = true
+            }
             read.loading.finishLoading()
         }
+        endDetection(read.loading)
     }
 }
 
