@@ -42,6 +42,14 @@ class PreviewCompatibilityTest {
             when (path) {
                 "/api/device" -> respond(metadata, headers = headersOf(HttpHeaders.ContentType, "application/json"))
                 "/api/thumbnail" -> respond("image", status)
+                "/api/stream" -> {
+                    assertEquals("bytes=0-4", request.headers[HttpHeaders.Range])
+                    assertEquals("\"v1\"", request.headers[HttpHeaders.IfRange])
+                    respond("image", status, headersOf(
+                        HttpHeaders.ContentRange to listOf("bytes 0-4/5"),
+                        HttpHeaders.ContentLength to listOf("5"),
+                    ))
+                }
                 else -> error("Unexpected request: $path")
             }
         }
@@ -112,6 +120,21 @@ class PreviewCompatibilityTest {
             assertTrue(preview.streamUrl.endsWith("/api/stream?rootId=r&path=%2Fa%20b.png"))
             assertEquals(listOf("/api/device"), calls)
         }
+
+    @Test
+    fun originalImageSampleRequiresAuthorizedBoundedRange() {
+        val meta = """{"deviceId":"demo","capabilities":{"thumbnails":false,"validatedRanges":true}}"""
+        val small = photo.copy(size = 5, etag = "v1")
+        withServer(meta, HttpStatusCode.PartialContent) { repo, calls ->
+            assertNull(repo.rowThumbnail(server, small.copy(rights = FileRights(preview = false))))
+            assertNull(repo.rowThumbnail(server, small.copy(size = 2_097_153)))
+            assertTrue(repo.rowThumbnail(server, small)?.imageBase64?.isNotEmpty() == true)
+            assertEquals(listOf("/api/device", "/api/stream"), calls)
+        }
+        withServer(meta, HttpStatusCode.OK) { repo, _ ->
+            assertNull(repo.rowThumbnail(server, small))
+        }
+    }
 
     @Test
     fun mismatchedDeviceDoesNotReceiveThumbnailRequests() =

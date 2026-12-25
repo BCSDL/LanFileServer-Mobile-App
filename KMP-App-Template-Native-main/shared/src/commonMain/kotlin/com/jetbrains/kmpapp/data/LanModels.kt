@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonElement
 @Serializable
 data class ServerCapabilities(
     val thumbnails: Boolean = true,
+    val validatedRanges: Boolean = false,
 )
 
 @Serializable

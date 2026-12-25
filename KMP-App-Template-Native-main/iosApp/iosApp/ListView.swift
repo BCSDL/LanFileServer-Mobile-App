@@ -75,7 +75,7 @@ struct ListView: View {
     private var locationPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("下载位置").font(.headline)
-            Text(bookmark.isEmpty ? "文件 / 我的 iPhone / LanFileServer / LanFileServer" : folderName)
+            Text(bookmark.isEmpty ? defaultDownloadLocation : folderName)
                 .font(.footnote).foregroundStyle(.secondary)
             HStack {
                 Button("选择目录") { choosingDirectory = true }
@@ -118,7 +118,7 @@ struct ListView: View {
         let state = viewModel.state
 
         NavigationStack {
-            ScrollView {
+            FileWorkspace {
                 VStack(alignment: .leading, spacing: 14) {
                     StatusPanel(state: state, onClear: viewModel.clearMessage)
                     ThemePanel(
@@ -145,7 +145,10 @@ struct ListView: View {
                             onRemove: { viewModel.removeServer(serverId: $0) }
                         )
                     }
-
+                }
+                .padding()
+            } files: {
+                VStack(alignment: .leading, spacing: 14) {
                     BrowserPanel(
                         state: state,
                         loadThumbnail: { item in try? await viewModel.rowThumbnail(item: item) },
@@ -190,6 +193,7 @@ struct ListView: View {
                 .padding()
             }
             .navigationTitle("LanFileServer")
+            .navigationBarTitleDisplayMode(.inline)
             .onChange(of: state.activeDownloadCount) { count in
                 if count == 0 { releaseDirectory() }
             }
@@ -348,6 +352,33 @@ struct ListView: View {
     }
 }
 
+/// 按当前窗口而非设备型号判断；分屏窄窗口沿用单列。
+private struct FileWorkspace<Settings: View, Files: View>: View {
+    @ViewBuilder let settings: () -> Settings
+    @ViewBuilder let files: () -> Files
+
+    var body: some View {
+        GeometryReader { bounds in
+            if bounds.size.width >= 900 && bounds.size.width > bounds.size.height {
+                HStack(alignment: .top, spacing: 0) {
+                    ScrollView { settings() }
+                        .frame(width: min(420, max(350, bounds.size.width * 0.36)))
+                    Divider()
+                    ScrollView { files() }
+                        .frame(maxWidth: .infinity)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        settings()
+                        files()
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct StatusPanel: View {
     let state: LanClientUiState
     let onClear: () -> Void
@@ -374,14 +405,7 @@ private struct MessageCard: View {
                     .font(.subheadline)
             }
             if let path, !path.isEmpty {
-                Text(path)
-                    .font(.caption)
-                    .lineLimit(2)
-                    .foregroundStyle(.secondary)
-                ShareLink(item: URL(fileURLWithPath: path)) {
-                    Label("打开/分享下载文件", systemImage: "square.and.arrow.up")
-                }
-                .font(.caption)
+                DownloadActions(path: path, showLocation: true)
             }
             Button("清除", action: onClear)
                 .font(.caption)
@@ -457,24 +481,9 @@ private struct PairingPanel: View {
             TextField("客户端名称", text: clientNameBinding)
                 .textFieldStyle(.roundedBorder)
 
-            HStack {
-                Button(action: onScanQr) {
-                    Label("扫描二维码", systemImage: "qrcode.viewfinder")
-                }
-                .buttonStyle(.bordered)
-                .disabled(state.isLoading)
-
-                Button(action: onCheckServer) {
-                    Label("检测", systemImage: "checkmark.circle")
-                }
-                .buttonStyle(.bordered)
-                .disabled(state.isLoading)
-
-                Button(action: onRequestPairing) {
-                    Label("提交配对", systemImage: "paperplane")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(state.isLoading)
+            ViewThatFits(in: .horizontal) {
+                HStack { pairingActions }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading) { pairingActions }
             }
 
             if state.pendingRequestId != nil {
@@ -512,6 +521,26 @@ private struct PairingPanel: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    @ViewBuilder private var pairingActions: some View {
+        Button(action: onScanQr) {
+            Label("扫描二维码", systemImage: "qrcode.viewfinder")
+        }
+        .buttonStyle(.bordered)
+        .disabled(state.isLoading)
+
+        Button(action: onCheckServer) {
+            Label("检测", systemImage: "checkmark.circle")
+        }
+        .buttonStyle(.bordered)
+        .disabled(state.isLoading)
+
+        Button(action: onRequestPairing) {
+            Label("提交配对", systemImage: "paperplane")
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(state.isLoading)
     }
 
     private var hostBinding: Binding<String> {
@@ -690,7 +719,11 @@ private struct BrowserPanel: View {
                 }
             }
 
-            if state.selectedServerId != nil {
+            if state.selectedServerId != nil && state.selectedItems.isEmpty {
+                Button("全选", action: onSelectAll)
+                    .buttonStyle(.bordered)
+                    .disabled(state.files.isEmpty)
+            } else if state.selectedServerId != nil {
                 SelectionPanel(
                     state: state,
                     onSelectAll: onSelectAll,
@@ -730,7 +763,8 @@ private struct BrowserPanel: View {
                         onDelete: { onDelete(item) },
                         onToggleSelection: { onToggleSelection(item) }
                     )
-                    .id([state.selectedServerId ?? "", fileKey(item), item.etag, String(item.modifiedTime), String(item.size)])
+                    .id([state.selectedServerId ?? "", fileKey(item), item.etag, String(item.modifiedTime),
+                         String(item.size), String(item.rights.preview)])
                     Divider()
                 }
             }
@@ -950,8 +984,9 @@ private struct FileThumb: View {
             do { try await Task.sleep(nanoseconds: 130_000_000) } catch { return }
             guard let source = await load(), !Task.isCancelled else { return }
             kind = source.kind.name
-            if source.kind.name == "Image", let bytes = Data(base64Encoded: source.imageBase64) {
-                thumbnail = UIImage(data: bytes)
+            if source.kind.name == "Image",
+               let frame = try? await MediaStream.imageCover(base64: source.imageBase64), !Task.isCancelled {
+                thumbnail = UIImage(cgImage: frame)
             } else if (kind == "Video" || kind == "Audio"), let url = URL(string: source.streamUrl),
                       let frame = try? await MediaStream.cover(url: url, fileName: source.fileName,
                         token: source.bearerToken, fingerprint: source.certificateFingerprint,
@@ -979,8 +1014,6 @@ private struct DownloadPanel: View {
     let onRetry: (String) -> Void
     let onDismiss: (String) -> Void
     let onClearHistory: () -> Void
-    @State private var localDocument: LocalDocument?
-    @State private var exportBatch: ExportBatch?
 
     var body: some View {
         SectionCard(title: "下载") {
@@ -1014,9 +1047,8 @@ private struct DownloadPanel: View {
                         if task.canRetry {
                             Button("重试") { onRetry(task.id) }
                         }
-                        if let url = localFileURL(task.localPath) {
-                            Button("打开") { localDocument = LocalDocument(url: url) }
-                            Button("导出") { exportBatch = ExportBatch(urls: [url]) }
+                        if let path = task.localPath, !path.isEmpty {
+                            DownloadActions(path: path)
                         }
                         Button("移除") { onDismiss(task.id) }
                             .disabled(task.status.name == "Running")
@@ -1049,27 +1081,14 @@ private struct DownloadPanel: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        if let url = localFileURL(item.localPath) {
-                            Menu {
-                                Button("打开") { localDocument = LocalDocument(url: url) }
-                                Button("导出") { exportBatch = ExportBatch(urls: [url]) }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                            }
+                        if let path = item.localPath, !path.isEmpty {
+                            DownloadActions(path: path)
                         }
                     }
                 }
             }
         }
-        .sheet(item: $localDocument) { document in
-            PreviewFrame(title: document.url.lastPathComponent, onClose: { localDocument = nil }) {
-                QuickLookPreview(url: document.url)
-            }
-            .preferredColorScheme(state.themeMode.colorScheme)
-        }
-        .sheet(item: $exportBatch) { batch in
-            DocumentExporter(urls: batch.urls)
-        }
+
     }
 }
 
@@ -1307,9 +1326,100 @@ private struct DocumentExporter: UIViewControllerRepresentable {
     }
 }
 
-private struct LocalDocument: Identifiable {
-    let id = UUID()
+private var defaultDownloadLocation: String {
+    let device = UIDevice.current.userInterfaceIdiom == .pad ? "我的 iPad" : "我的 iPhone"
+    let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+        ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "LanFileServer"
+    return "文件 / \(device) / \(app) / LanFileServer"
+}
+
+private struct DownloadActions: View {
+    let path: String
+    var showLocation = false
+    @AppStorage("download.bookmark") private var bookmark = Data()
+    @State private var action: Action?
+    @State private var directory: URL?
+    @State private var failed = false
+
+    private enum Action: String, Identifiable {
+        case open, share, export
+        var id: String { rawValue }
+    }
+
+    private var file: URL { URL(fileURLWithPath: path) }
+    private var location: String {
+        let parent = file.deletingLastPathComponent()
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        if parent.deletingLastPathComponent().standardizedFileURL == documents?.standardizedFileURL {
+            return "\(defaultDownloadLocation) / \(file.lastPathComponent)"
+        }
+        return "\(parent.lastPathComponent) / \(file.lastPathComponent)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if showLocation {
+                Text(location).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+            }
+            HStack {
+                Button("打开") { present(.open) }
+                if showLocation {
+                    Button("分享") { present(.share) }
+                } else {
+                    Button("导出") { present(.export) }
+                }
+            }
+            .buttonStyle(.bordered)
+        }
+        .font(.caption)
+        .alert("文件已移动或目录授权失效，请在「文件」中查看或重新选择目录", isPresented: $failed) {
+            Button("好", role: .cancel) {}
+        }
+        .sheet(item: $action, onDismiss: release) { selected in
+            switch selected {
+            case .open:
+                PreviewFrame(title: file.lastPathComponent, onClose: { action = nil }) {
+                    QuickLookPreview(url: file)
+                }
+            case .export:
+                DocumentExporter(urls: [file])
+            case .share:
+                FileShareSheet(url: file)
+            }
+        }
+        .onDisappear { if action == nil { release() } }
+    }
+
+    private func present(_ selected: Action) {
+        if !bookmark.isEmpty {
+            var stale = false
+            if let folder = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI],
+                                     relativeTo: nil, bookmarkDataIsStale: &stale),
+               !stale, folder.standardizedFileURL.path == file.deletingLastPathComponent().standardizedFileURL.path,
+               folder.startAccessingSecurityScopedResource() {
+                directory = folder
+            }
+        }
+        guard FileManager.default.isReadableFile(atPath: path) else {
+            release()
+            failed = true
+            return
+        }
+        action = selected
+    }
+
+    private func release() {
+        directory?.stopAccessingSecurityScopedResource()
+        directory = nil
+    }
+}
+
+private struct FileShareSheet: UIViewControllerRepresentable {
     let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 private struct ExportBatch: Identifiable {
@@ -1446,11 +1556,6 @@ private func safeFileName(_ value: String) -> String {
     return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "download.bin" : cleaned
 }
 
-
-private func localFileURL(_ path: String?) -> URL? {
-    guard let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
-    return URL(fileURLWithPath: path)
-}
 
 private func mobileError(_ message: String) -> NSError {
     NSError(domain: "LanFileServer.Mobile", code: 1, userInfo: [NSLocalizedDescriptionKey: message])

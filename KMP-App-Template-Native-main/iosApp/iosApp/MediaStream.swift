@@ -278,6 +278,24 @@ private actor CoverQueue {
 }
 
 extension MediaStream {
+    static func imageCover(base64: String) async throws -> CGImage? {
+        try await CoverQueue.shared.run {
+            guard let data = Data(base64Encoded: base64) else { return nil }
+            return scaledCover(data)
+        }
+    }
+
+    private static func scaledCover(_ data: Data) -> CGImage? {
+        guard data.count <= 2_097_152,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 192
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
     static func cover(url: URL, fileName: String, token: String, fingerprint: String, video: Bool) async throws -> CGImage? {
         try await CoverQueue.shared.run {
             let stream = try MediaStream(url: url, fileName: fileName, token: token, fingerprint: fingerprint, coverOnly: true)
@@ -291,14 +309,8 @@ extension MediaStream {
                 }
                 let fields = try await stream.asset.load(.commonMetadata)
                 guard let artwork = fields.first(where: { $0.commonKey == .commonKeyArtwork }),
-                      let data = try await artwork.load(.dataValue), data.count <= 2_097_152,
-                      let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 192
-                ]
-                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                      let data = try await artwork.load(.dataValue) else { return nil }
+                return scaledCover(data)
             } onCancel: {
                 stream.asset.cancelLoading()
                 stream.stop()

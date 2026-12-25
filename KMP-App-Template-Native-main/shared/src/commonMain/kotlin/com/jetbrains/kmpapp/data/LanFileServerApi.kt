@@ -321,6 +321,33 @@ class LanFileServerApi(
         return response.bodyAsBytes()
     }
 
+    /** 仅在有预览权时按范围读取小图，拒绝超预算、版本变化或退回整文件的响应。 */
+    internal suspend fun imageSample(server: PairedServer, item: FileItem): ByteArray? {
+        if (!item.rights.preview || item.isFolder || item.size !in 1L..2_097_152L) return null
+        val range = "0-${item.size - 1}"
+        return paired(server).prepareGet(streamUrl(server, item)) {
+            header(HttpHeaders.Authorization, "Bearer ${server.token}")
+            header(HttpHeaders.Range, "bytes=$range")
+            header(HttpHeaders.AcceptEncoding, "identity")
+            if (item.etag.isNotBlank()) header(HttpHeaders.IfRange, "\"${item.etag.trim('"')}\"")
+            timeout { requestTimeoutMillis = 7000 }
+        }.execute { response ->
+            if (response.status.value != 206 ||
+                response.headers[HttpHeaders.ContentRange] != "bytes $range/${item.size}" ||
+                response.headers[HttpHeaders.ContentLength]?.toLongOrNull() != item.size
+            ) return@execute null
+            val bytes = ByteArray(item.size.toInt())
+            val channel = response.bodyAsChannel()
+            var offset = 0
+            while (offset < bytes.size) {
+                val n = channel.readAvailable(bytes, offset, bytes.size - offset)
+                if (n < 0) return@execute null
+                offset += n
+            }
+            bytes
+        }
+    }
+
     fun streamUrl(server: PairedServer, item: FileItem): String {
         return "${server.baseUrl()}/api/stream?rootId=${item.rootId.urlEncode()}&path=${item.path.urlEncode()}"
     }

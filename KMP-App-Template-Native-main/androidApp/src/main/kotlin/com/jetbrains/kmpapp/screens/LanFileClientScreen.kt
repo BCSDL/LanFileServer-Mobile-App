@@ -17,9 +17,9 @@ import com.jetbrains.kmpapp.downloads.Transfer
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.widget.Toast
 import androidx.compose.runtime.DisposableEffect
 import androidx.media3.common.Player
@@ -61,6 +61,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -445,19 +446,14 @@ fun LanFileClientScreen() {
         ) { scaffoldPadding ->
             val safePadding = WindowInsets.safeDrawing.asPaddingValues()
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val contentMaxWidth = if (maxWidth > 900.dp) 1120.dp else maxWidth
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        top = scaffoldPadding.calculateTopPadding() + 8.dp,
-                        end = 16.dp,
-                        bottom = safePadding.calculateBottomPadding() + 16.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                val contentMaxWidth = maxWidth
+                val insets = PaddingValues(
+                    start = 16.dp,
+                    top = scaffoldPadding.calculateTopPadding() + 8.dp,
+                    end = 16.dp,
+                    bottom = safePadding.calculateBottomPadding() + 16.dp,
+                )
+                val settings: LazyListScope.() -> Unit = {
                     if (state.isLoading) {
                         item(key = "loading") {
                             LinearProgressIndicator(
@@ -492,8 +488,11 @@ fun LanFileClientScreen() {
 
                     item(key = "location") {
                         Column(Modifier.fillMaxWidth().widthIn(max = contentMaxWidth)) {
-                            val name = defaultTree?.let { android.provider.DocumentsContract.getTreeDocumentId(it) }
-                            Text("下载位置：" + (name ?: "Downloads/LanFileServer"))
+                            val name = defaultTree?.let {
+                                android.provider.DocumentsContract.getTreeDocumentId(it)
+                                    .removePrefix("raw:/storage/emulated/0/").removePrefix("primary:")
+                            }
+                            Text("下载位置：" + (name ?: "${Environment.DIRECTORY_DOWNLOADS}/LanFileServer"))
                             Row {
                                 TextButton(onClick = { chooseFolder.launch(defaultTree) }) { Text("选择目录") }
                                 if (defaultTree != null) TextButton(onClick = {
@@ -539,7 +538,8 @@ fun LanFileClientScreen() {
                             )
                         }
                     }
-
+                }
+                val browser: LazyListScope.() -> Unit = {
                     item(key = "browser") {
                         BrowserPanel(
                             state = state,
@@ -576,7 +576,11 @@ fun LanFileClientScreen() {
                             if (item.isFolder) return@LaunchedEffect
                             delay(130)
                             val result = viewModel.rowThumbnail(item) ?: return@LaunchedEffect
-                            if (result.kind == PreviewKind.Video || result.kind == PreviewKind.Audio) {
+                            if (result.kind == PreviewKind.Image) {
+                                cover = withContext(Dispatchers.Default) {
+                                    decodeCover(Base64.decode(result.imageBase64, Base64.DEFAULT))?.asImageBitmap()
+                                }
+                            } else if (result.kind == PreviewKind.Video || result.kind == PreviewKind.Audio) {
                                 thumb = PreviewContent(item.name, result.kind)
                                 cover = mediaCover(result)?.asImageBitmap()
                             } else {
@@ -605,6 +609,36 @@ fun LanFileClientScreen() {
                                 onToggleSelection = { viewModel.toggleFileSelection(item) },
                             )
                         }
+                    }
+                }
+
+                val spacing = Arrangement.spacedBy(12.dp)
+                if (maxWidth >= 900.dp && maxWidth > maxHeight) {
+                    val sidebar = (maxWidth * 0.35f).coerceIn(336.dp, 408.dp)
+                    Row(Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            modifier = Modifier.width(sidebar),
+                            contentPadding = insets,
+                            verticalArrangement = spacing,
+                            content = settings,
+                        )
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = insets,
+                            verticalArrangement = spacing,
+                            content = browser,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = insets,
+                        verticalArrangement = spacing,
+                    ) {
+                        settings()
+                        browser()
                     }
                 }
             }
@@ -753,13 +787,7 @@ private fun ThemePanel(
         ) {
             Column(Modifier.weight(1f)) {
                 Text("显示模式", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "自动同步已启用，文件列表会跟随服务器变化刷新",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+
             }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1136,7 +1164,7 @@ private fun BrowserPanel(
                         ) {
                             Text(
                                 when {
-                                    selectedItemCount == 0 -> "可点文件自动预览，勾选后可批量处理"
+                                    selectedItemCount == 0 -> "${state.files.size} 项"
                                     selectedFolderCount == 0 -> "已选 $selectedFileCount 个文件"
                                     selectedFileCount == 0 -> "已选 $selectedFolderCount 个文件夹"
                                     else -> "已选 $selectedFileCount 个文件、$selectedFolderCount 个文件夹"
@@ -1144,7 +1172,7 @@ private fun BrowserPanel(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            OutlinedButton(
+                            if (state.canUpload) OutlinedButton(
                                 enabled = state.canUpload && !state.isLoading,
                                 onClick = { onUpload(false) },
                             ) {
@@ -1152,7 +1180,7 @@ private fun BrowserPanel(
                                 Spacer(Modifier.width(6.dp))
                                 Text("上传文件")
                             }
-                            OutlinedButton(enabled = state.canCreateFolder && !state.isLoading,
+                            if (state.canCreateFolder) OutlinedButton(enabled = state.canCreateFolder && !state.isLoading,
                                 onClick = { onUpload(true) }) { Text("上传文件夹") }
                             OutlinedButton(
                                 enabled = state.files.isNotEmpty(),
@@ -1160,53 +1188,54 @@ private fun BrowserPanel(
                             ) {
                                 Text("全选")
                             }
-                            OutlinedButton(
-                                enabled = selectedItemCount > 0,
-                                onClick = onClearSelection,
-                            ) {
-                                Text("取消选择")
-                            }
-                            Button(
-                                enabled = selectedFileCount > 0 && state.canDownloadSelected && !state.isLoading,
-                                onClick = onDownloadSelected,
-                            ) {
-                                Text("批量下载")
-                            }
-                            Button(
-                                enabled = selectedItemCount > 0 && state.canDownloadZip && !state.isLoading,
-                                onClick = onDownloadSelectedZip,
-                            ) {
-                                Text("打包 ZIP")
-                            }
-                            OutlinedButton(
-                                enabled = selectedFileCount > 0 && state.canDownloadSelected && !state.isLoading,
-                                onClick = onSaveSelectedAs,
-                            ) {
-                                Text("批量另存为")
-                            }
-                            OutlinedButton(
-                                enabled = selectedItemCount > 0 && state.canDownloadZip && !state.isLoading,
-                                onClick = onSaveSelectedZipAs,
-                            ) {
-                                Text("另存 ZIP")
-                            }
-                            OutlinedButton(
-                                enabled = selectedItemCount > 0 && state.canDeleteSelected &&
-                                    state.selectedItems.none { it.path == "/" } && !state.isLoading,
-                                onClick = onDeleteSelected,
-                            ) {
-                                Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("删除所选")
+                            if (selectedItemCount > 0) {
+                                OutlinedButton(
+                                    enabled = selectedItemCount > 0,
+                                    onClick = onClearSelection,
+                                ) {
+                                    Text("取消选择")
+                                }
+                                Button(
+                                    enabled = selectedFileCount > 0 && state.canDownloadSelected && !state.isLoading,
+                                    onClick = onDownloadSelected,
+                                ) {
+                                    Text("批量下载")
+                                }
+                                Button(
+                                    enabled = selectedItemCount > 0 && state.canDownloadZip && !state.isLoading,
+                                    onClick = onDownloadSelectedZip,
+                                ) {
+                                    Text("打包 ZIP")
+                                }
+                                OutlinedButton(
+                                    enabled = selectedFileCount > 0 && state.canDownloadSelected && !state.isLoading,
+                                    onClick = onSaveSelectedAs,
+                                ) {
+                                    Text("批量另存为")
+                                }
+                                OutlinedButton(
+                                    enabled = selectedItemCount > 0 && state.canDownloadZip && !state.isLoading,
+                                    onClick = onSaveSelectedZipAs,
+                                ) {
+                                    Text("另存 ZIP")
+                                }
+                                OutlinedButton(
+                                    enabled = selectedItemCount > 0 && state.canDeleteSelected &&
+                                        state.selectedItems.none { it.path == "/" } && !state.isLoading,
+                                    onClick = onDeleteSelected,
+                                ) {
+                                    Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("删除所选")
+                                }
                             }
                         }
                         Text(
                             when {
-                                state.canMutateCurrentFolder ->
-                                    "删除文件夹会同时删除其中内容。"
-                                state.currentRootId != null ->
-                                    "当前客户端或共享目录为只读；上传、重命名和删除不可用。"
-                                else -> "进入共享目录后可上传文件。"
+                                state.canMutateCurrentFolder -> "删除文件夹会同时删除其中内容。"
+                                state.files.any { it.rights.requireApproval } -> "下载需审批"
+                                state.currentRootId != null -> "只读"
+                                else -> "共享目录"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1402,35 +1431,19 @@ private fun SortBar(
         shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        FlowRow(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "排序",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
+            FileSortKey.entries.forEach { key ->
+                FilterChip(
+                    selected = state.sortKey == key,
+                    onClick = { onSortKey(key) },
+                    label = { Text(key.label()) },
                 )
-                OutlinedButton(onClick = onToggleDirection) {
-                    Text(if (state.sortDirection == SortDirection.Asc) "升序" else "降序")
-                }
             }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FileSortKey.entries.forEach { key ->
-                    FilterChip(
-                        selected = state.sortKey == key,
-                        onClick = { onSortKey(key) },
-                        label = { Text(key.label()) },
-                    )
-                }
+            TextButton(onClick = onToggleDirection) {
+                Text(if (state.sortDirection == SortDirection.Asc) "升序" else "降序")
             }
         }
     }
@@ -1588,8 +1601,8 @@ private fun FileThumb(
     ) {
         if (cover != null) {
             Image(cover, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            Text(
-                if (thumbnail?.kind == PreviewKind.Video) "▶" else "♫",
+            if (thumbnail != null) Text(
+                if (thumbnail.kind == PreviewKind.Video) "▶" else "♫",
                 modifier = Modifier.align(Alignment.BottomEnd)
                     .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(topStart = 5.dp))
                     .padding(horizontal = 4.dp),
@@ -1598,22 +1611,6 @@ private fun FileThumb(
             )
             return@Box
         }
-        if (thumbnail?.kind == PreviewKind.Image && thumbnail.imageBase64.isNotBlank()) {
-            val imageBitmap = remember(thumbnail.imageBase64) {
-                val bytes = Base64.decode(thumbnail.imageBase64, Base64.DEFAULT)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }
-            if (imageBitmap != null) {
-                Image(
-                    bitmap = imageBitmap,
-                    contentDescription = item.name,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                )
-                return@Box
-            }
-        }
-
         Text(
             when {
                 item.isFolder -> "DIR"

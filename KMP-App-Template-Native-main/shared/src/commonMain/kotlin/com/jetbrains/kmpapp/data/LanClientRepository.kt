@@ -15,7 +15,9 @@ class LanClientRepository(
     private val downloads: FileDownloadStore,
     private val json: Json,
 ) {
-    private val thumbnailSupport = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    private enum class ThumbnailSource { Server, Local, None }
+
+    private val thumbnailSupport = MutableStateFlow<Map<String, ThumbnailSource>>(emptyMap())
     private val capabilityLookup = Mutex()
 
     private fun PairedServer.capabilityKey() = "$serverId|${baseUrl()}"
@@ -25,19 +27,24 @@ class LanClientRepository(
     }
 
     // 恢复历史配对时不一定会经过设备发现；只在首次需要图片时查询，不改动已有证书固定信息。
-    private suspend fun supportsThumbnails(server: PairedServer): Boolean {
+    private suspend fun thumbnailSource(server: PairedServer): ThumbnailSource {
         val key = server.capabilityKey()
         thumbnailSupport.value[key]?.let { return it }
         return capabilityLookup.withLock {
             thumbnailSupport.value[key]?.let { return@withLock it }
             val supported = try {
                 val device = api.getDevice(server.baseUrl())
-                (device.deviceId.isBlank() || device.deviceId == server.serverId) && device.capabilities.thumbnails
+                when {
+                    device.deviceId.isNotBlank() && device.deviceId != server.serverId -> ThumbnailSource.None
+                    device.capabilities.thumbnails -> ThumbnailSource.Server
+                    device.deviceId == server.serverId && device.capabilities.validatedRanges -> ThumbnailSource.Local
+                    else -> ThumbnailSource.None
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 // 设备元数据读取失败不影响旧接口；501 仍能明确关闭缩略图请求。
-                true
+                ThumbnailSource.Server
             }
             thumbnailSupport.update { it + (key to supported) }
             supported
@@ -45,12 +52,16 @@ class LanClientRepository(
     }
 
     private suspend fun imageThumbnail(server: PairedServer, item: FileItem, size: Int): ByteArray? {
-        if (!supportsThumbnails(server)) return null
+        when (thumbnailSource(server)) {
+            ThumbnailSource.None -> return null
+            ThumbnailSource.Local -> return api.imageSample(server, item)
+            ThumbnailSource.Server -> Unit
+        }
         return try {
             api.thumbnail(server, item, size)
         } catch (e: LanApiException) {
             if (e.statusCode != 501) throw e
-            thumbnailSupport.update { it + (server.capabilityKey() to false) }
+            thumbnailSupport.update { it + (server.capabilityKey() to ThumbnailSource.None) }
             null
         }
     }
@@ -266,7 +277,7 @@ class LanClientRepository(
     fun canAutoThumbnail(server: PairedServer, item: FileItem): Boolean {
         if (item.isFolder || !item.rights.preview) return false
         return when (previewKind(item)) {
-            PreviewKind.Image -> thumbnailSupport.value[server.capabilityKey()] != false
+            PreviewKind.Image -> thumbnailSupport.value[server.capabilityKey()] != ThumbnailSource.None
             PreviewKind.Text -> true
             else -> false
         }

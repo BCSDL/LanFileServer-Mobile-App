@@ -13,7 +13,11 @@ It is currently a read-only preview build, with separate build and device-signin
 - iOS：AVPlayer 负责解码；Quick Look 视系统支持范围预览办公文件。禁止下载、要求审批或屏幕保护时，不向 Quick Look 交付办公文件。检测到录屏或进入后台会遮挡受保护页面，但无法保证拦截系统截图。
 - 受限角色只列目录；下载需管理员在本机批准。等待最多 5 分钟，批准只适用于指定设备和当前文件版本。严格限制场景不要启用原件预览或另行签发临时链接。
 
-在下载位置中选择系统授权目录或恢复默认。Android 默认 Downloads/LanFileServer；iOS 默认「文件 → 我的 iPhone → LanFileServer → LanFileServer」。选择目录不移动旧文件。目录被移除、授权失效时请重新选择。
+在下载位置中选择系统授权目录或恢复默认。Android 默认使用系统下载目录下的 LanFileServer；在苹果「文件」中，iPad 选「我的 iPad」，iPhone 选「我的 iPhone」，然后进入 LanFileServer → LanFileServer。选择目录不移动旧文件。目录被移除、授权失效时请重新选择。
+
+横屏可用宽度至少为 900 pt/dp 时，左边是设置，右边是文件，两侧分别滚动。下载完成后的「打开」直接预览本地文件，「分享」单独唤起系统分享面板。
+
+3.0 服务端不生成缩略图。仅在允许预览并且同一配对服务器支持校验范围读取时，客户端按需读取不超过 2 MiB 的图片，在本机缩小；较大图片保留类型图标，仍可手动预览。旧版服务端继续使用其缩略图接口。
 
 ## 音视频预览（1.8.0）
 

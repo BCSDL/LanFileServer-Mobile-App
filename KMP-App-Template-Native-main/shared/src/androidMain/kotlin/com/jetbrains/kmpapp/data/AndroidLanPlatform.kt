@@ -86,7 +86,7 @@ actual class FileDownloadStore actual constructor() {
         resolver.update(uri, values, null, null)
         return DownloadedFile(
             fileName = fileName,
-            localPath = "Downloads/LanFileServer/$fileName",
+            localPath = "${Environment.DIRECTORY_DOWNLOADS}/LanFileServer/$fileName",
             size = bytes.size.toLong(),
             contentUri = uri.toString(),
         )

@@ -18,11 +18,15 @@ import io.ktor.client.request.get
 /** 真机回归仅允许独立包；后台调度器看不到此测试使用的临时队列。 */
 class QueueCheckRunner : Instrumentation() {
     private var expectedPin: String? = null
+    private var lab: String? = null
+    private var scan: String? = null
     private var integrity = false
     private var media: String? = null
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         expectedPin = arguments?.getString("testTlsPin")
+        lab = arguments?.getString("lab")
+        scan = arguments?.getString("scan")
         integrity = arguments?.getString("integrity") == "server"
         media = arguments?.getString("media")
         start()
@@ -32,6 +36,12 @@ class QueueCheckRunner : Instrumentation() {
         val report = Bundle()
         try {
             check(targetContext.packageName == "com.jetbrains.kmpapp.queuecheck")
+            lab?.let { mode ->
+                waitForIdleSync()
+                report.putString("stream", checkLab(targetContext, mode, scan))
+                finish(Activity.RESULT_OK, report)
+                return
+            }
             if (integrity) {
                 checkIntegrity(requireNotNull(expectedPin))
                 report.putString("stream", "PASS: interrupted resume, mismatch rejected, retry and shared stream")

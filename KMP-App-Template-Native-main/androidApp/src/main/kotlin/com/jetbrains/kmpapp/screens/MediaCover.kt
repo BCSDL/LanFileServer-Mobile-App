@@ -98,7 +98,7 @@ private fun CoverSource.id3Cover(): Bitmap? {
     return null
 }
 
-private fun decodeCover(bytes: ByteArray): Bitmap? {
+internal fun decodeCover(bytes: ByteArray): Bitmap? {
     if (bytes.size > MAX_BYTES) return null
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)

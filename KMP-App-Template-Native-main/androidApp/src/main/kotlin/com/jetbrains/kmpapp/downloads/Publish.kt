@@ -69,7 +69,7 @@ internal fun publish(context: Context, source: File, task: Transfer, check: () -
             val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             check(resolver.update(uri, values, null, null) == 1)
         }
-        return DownloadedFile(name, if (destination == null) "Downloads/LanFileServer/$name" else name,
+        return DownloadedFile(name, if (destination == null) "${Environment.DIRECTORY_DOWNLOADS}/LanFileServer/$name" else name,
             source.length(), uri.toString())
     } catch (e: Exception) {
         runCatching {

@@ -31,7 +31,7 @@ import java.io.File
 
 private const val PREVIEW_LIMIT = 128L * 1024 * 1024
 
-private suspend fun fetchDocument(preview: PreviewContent, file: File) {
+internal suspend fun fetchDocument(preview: PreviewContent, file: File) {
     require(preview.size <= PREVIEW_LIMIT) { "文件过大，请使用下载功能" }
     val url = preview.streamUrl.toHttpUrl()
     val origin = url.newBuilder().encodedPath("/").query(null).build().toString()
@@ -56,7 +56,7 @@ private suspend fun fetchDocument(preview: PreviewContent, file: File) {
     }
 }
 
-private fun renderPage(file: File, index: Int, pdf: Boolean): Pair<Bitmap, Int> {
+internal fun renderPage(file: File, index: Int, pdf: Boolean): Pair<Bitmap, Int> {
     if (!pdf) {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, options)
