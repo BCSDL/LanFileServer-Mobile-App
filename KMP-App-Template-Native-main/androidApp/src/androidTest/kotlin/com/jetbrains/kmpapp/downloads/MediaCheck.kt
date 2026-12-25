@@ -23,7 +23,7 @@ internal fun Instrumentation.checkMedia(pin: String, server: Boolean): String {
     val formats = videos + listOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff")
     val results = mutableListOf<String>()
     val hls = listOf("hls-mkv", "hls-aiff")
-    val cases = if (server) hls + listOf("force-mkv", "tracks-mkv", "external-mkv")
+    val cases = if (server) hls + listOf("force-mkv", "tracks-mkv", "external-mkv", "bitmap-mkv")
         else formats + hls + listOf("cover", "forbidden", "redirect", "badpin", "expired")
     for (ext in cases) {
         val actual = if (ext == "expired" || ext == "badpin") "mp4" else ext.substringAfter('-')
@@ -50,12 +50,20 @@ internal fun Instrumentation.checkMedia(pin: String, server: Boolean): String {
         lateinit var player: ExoPlayer
         var texture: SurfaceTexture? = null
         var surface: Surface? = null
-        val selected = ext == "tracks-mkv" || ext == "external-mkv"
+        val selected = ext in listOf("tracks-mkv", "external-mkv", "bitmap-mkv")
         val session = if (selected) {
             val tracks = CompatibleSession(preview, 0, false).use { it.tracks() }
             check(tracks.audio.map { it.id } == listOf("0", "1"))
-            val subtitle = tracks.subtitles.single { if (ext == "tracks-mkv") it.id == "s0" else it.id.startsWith("f") }
-            CompatibleSession(preview, 0, false, 1, subtitle.id, tracks.revision)
+            check(tracks.subtitleOffsetLimitMs == 30000)
+            val subtitle = tracks.subtitles.single {
+                when (ext) {
+                    "tracks-mkv" -> it.id == "s0"
+                    "bitmap-mkv" -> it.id == "s1" && it.label.contains("PGS")
+                    else -> it.id.startsWith("f")
+                }
+            }
+            CompatibleSession(preview, 0, false, 1, subtitle.id, tracks.revision,
+                when (ext) { "bitmap-mkv" -> 1200; "external-mkv" -> -2000; else -> 0 })
         } else if (ext in hls || server) CompatibleSession(preview, 0, ext.startsWith("force")) else null
         val seekTime = if (server) 9500L else 3500L
         try {

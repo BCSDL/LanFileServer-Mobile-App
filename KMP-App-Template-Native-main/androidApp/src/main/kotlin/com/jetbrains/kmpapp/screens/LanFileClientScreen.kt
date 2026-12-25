@@ -73,6 +73,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Slider
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -1674,6 +1675,40 @@ private fun PreviewDialog(
     }
 }
 
+@Composable
+private fun CaptionTiming(offset: Int, limit: Int, onApply: (Int) -> Unit) {
+    fun label(ms: Int): String = when {
+        ms == 0 -> "同步"
+        ms < 0 -> "提前 ${-ms / 1000.0} 秒"
+        else -> "延后 ${ms / 1000.0} 秒"
+    }
+    var editing by remember { mutableStateOf(false) }
+    var draft by remember(offset) { androidx.compose.runtime.mutableIntStateOf(offset) }
+    TextButton(onClick = { draft = offset; editing = true }) {
+        Text(label(offset), maxLines = 1)
+    }
+    if (editing) {
+        AlertDialog(
+            onDismissRequest = { editing = false },
+            title = { Text("字幕时间") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(label(draft), style = MaterialTheme.typography.titleLarge)
+                    Slider(value = draft.toFloat(), valueRange = -limit.toFloat()..limit.toFloat(),
+                        onValueChange = { draft = Math.round(it / 100f) * 100 })
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        TextButton(enabled = draft > -limit, onClick = { draft -= 100 }) { Text("提前 0.1 秒") }
+                        TextButton(onClick = { draft = 0 }) { Text("归零") }
+                        TextButton(enabled = draft < limit, onClick = { draft += 100 }) { Text("延后 0.1 秒") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { editing = false; onApply(draft) }) { Text("应用") } },
+            dismissButton = { TextButton(onClick = { editing = false }) { Text("取消") } },
+        )
+    }
+}
+
 private class PlaybackBookmark {
     var position = 0L
     var playing = true
@@ -1715,6 +1750,7 @@ private fun StreamPlayer(
     var tracks by remember(preview) { mutableStateOf<MediaTracks?>(null) }
     var audio by remember(preview) { mutableStateOf("") }
     var subtitle by remember(preview) { mutableStateOf("") }
+    var offset by remember(preview, subtitle) { androidx.compose.runtime.mutableIntStateOf(0) }
     DisposableEffect(preview) {
         val probe = CompatibleSession(preview, 0, false)
         val scope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate)
@@ -1733,9 +1769,9 @@ private fun StreamPlayer(
     var menu by remember { mutableStateOf(false) }
     val compatibility = fallback || choice == "兼容" || height > 0 ||
         (choice != "原片" && (audio.isNotEmpty() || subtitle.isNotEmpty()))
-    val session = remember(preview, choice, height, fallback, attempt, audio, subtitle) {
+    val session = remember(preview, choice, height, fallback, attempt, audio, subtitle, offset) {
         if (compatibility) CompatibleSession(preview, height, choice == "兼容" || height > 0,
-            audio.toIntOrNull(), subtitle, tracks?.revision.orEmpty()) else null
+            audio.toIntOrNull(), subtitle, tracks?.revision.orEmpty(), offset) else null
     }
     var playlist by remember(session) { mutableStateOf<String?>(null) }
     var openingError by remember(session) { mutableStateOf<String?>(null) }
@@ -1834,6 +1870,9 @@ private fun StreamPlayer(
                 }
                 if (list.subtitles.isNotEmpty()) {
                     TrackMenu(Modifier.weight(1f), "关闭字幕", list.subtitles, subtitle) { subtitle = it }
+                    if (subtitle.isNotEmpty() && list.subtitleOffsetLimitMs >= 100) {
+                        CaptionTiming(offset, list.subtitleOffsetLimitMs) { offset = it }
+                    }
                 }
             }
         }

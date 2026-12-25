@@ -56,11 +56,14 @@ internal fun createStreamPlayer(context: Context, preview: PreviewContent, hls: 
 internal class MediaStartException(message: String) : IOException(message)
 
 internal data class MediaTrack(val id: String, val label: String)
-internal data class MediaTracks(val revision: String, val audio: List<MediaTrack>, val subtitles: List<MediaTrack>)
+internal data class MediaTracks(
+    val revision: String, val audio: List<MediaTrack>, val subtitles: List<MediaTrack>, val subtitleOffsetLimitMs: Int,
+)
 
 internal class CompatibleSession(
     preview: PreviewContent, height: Int, force: Boolean,
     private val audio: Int? = null, private val subtitle: String = "", revision: String = "",
+    private val subtitleOffsetMs: Int = 0,
 ) : AutoCloseable {
     private val url = preview.streamUrl.toHttpUrl().also {
         require(it.isHttps && it.encodedPath.endsWith("/api/stream") && preview.bearerToken.isNotBlank())
@@ -75,6 +78,10 @@ internal class CompatibleSession(
         .addQueryParameter("height", height.toString()).addQueryParameter("force", force.toString()).apply {
             if (audio != null) addQueryParameter("audio", audio.toString())
             if (subtitle.isNotEmpty()) addQueryParameter("subtitle", subtitle)
+            if (subtitleOffsetMs != 0) {
+                require(subtitle.isNotEmpty() && subtitleOffsetMs in -30000..30000)
+                addQueryParameter("subtitleOffsetMs", subtitleOffsetMs.toString())
+            }
             if (audio != null || subtitle.isNotEmpty()) addQueryParameter("revision", revision)
         }.build())
         .post(ByteArray(0).toRequestBody()).build())
@@ -93,7 +100,8 @@ internal class CompatibleSession(
                 MediaTrack(item.getString("id"), item.getString("label"))
             }
         }
-        MediaTracks(data.getString("revision"), choices("audio"), choices("subtitles"))
+        MediaTracks(data.getString("revision"), choices("audio"), choices("subtitles"),
+            data.optInt("subtitleOffsetLimitMs", 0).coerceIn(0, 30000) / 100 * 100)
     }
 
     fun open(): String = start.execute().use { response ->
@@ -114,7 +122,8 @@ internal class CompatibleSession(
         val location = "$base/$id"
         resource = location
         if ((audio != null && data.optInt("audio", -1) != audio) ||
-            (subtitle.isNotEmpty() && data.optString("subtitle") != subtitle)) {
+            (subtitle.isNotEmpty() && data.optString("subtitle") != subtitle) ||
+            data.optInt("subtitleOffsetMs", 0) != subtitleOffsetMs) {
             close()
             throw MediaStartException("服务端没有确认所选轨道")
         }
