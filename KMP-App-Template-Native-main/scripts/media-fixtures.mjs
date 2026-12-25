@@ -149,7 +149,7 @@ if (process.argv.includes('--apple')) {
 if (process.argv.includes('--apple') || process.argv.includes('--split')) {
     const path = join(dir, 'black.mp4');
     execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=60',
-        '-f', 'lavfi', '-i', 'anoisesrc=color=pink:amplitude=0.01:seed=313:sample_rate=44100',
+        '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
         '-t', '46', '-vf', "drawbox=color=black:t=fill:enable='between(t,21,33.6)'",
         '-c:v', 'libx264', '-profile:v', 'main', '-preset', 'veryfast', '-bf', '2', '-g', '150',
         '-pix_fmt', 'yuv420p', '-crf', '17', '-c:a', 'aac', '-b:a', '192k', path]);

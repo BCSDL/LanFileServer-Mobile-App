@@ -14,9 +14,15 @@ struct PlaybackProgress {
     private var resumed = false
     private var repositioned = false
 
-    mutating func sample(now: Double, time: Double, active: Bool, ahead: Double) -> Action {
+    func isStationary(at time: Double) -> Bool {
+        guard let lastTime else { return false }
+        return abs(time - lastTime) < 0.04
+    }
+
+    mutating func sample(now: Double, time: Double, active: Bool, ahead: Double,
+                         idle: Bool = false) -> Action {
         guard active, time.isFinite else { self = Self(); return .none }
-        guard let previous = lastTime, abs(time - previous) < 0.04 else {
+        guard isStationary(at: time) else {
             self = Self()
             lastTime = time
             since = now
@@ -24,11 +30,12 @@ struct PlaybackProgress {
         }
         let elapsed = now - since
         if elapsed >= 20 { return .fail }
-        if elapsed >= 5, !repositioned {
+        // 播放器停止索取字节时不等网络超时。正在收数据时留给播放器更多时间。
+        if elapsed >= (idle ? 1.25 : 5), !repositioned {
             repositioned = true
             return .reposition
         }
-        if elapsed >= 1.5, !resumed, !repositioned, ahead >= 0.4 {
+        if elapsed >= 0.5, !resumed, !repositioned, ahead >= 0.4 {
             resumed = true
             return .resume
         }
@@ -132,7 +139,7 @@ final class VideoPlayback {
         clockMonitor = Task { @MainActor [weak self, weak item] in
             var progress = PlaybackProgress()
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
                 guard let self, let item, self.player.currentItem === item else { return }
                 let player = self.player
                 let position = player.currentTime()
@@ -140,11 +147,16 @@ final class VideoPlayback {
                 let active = player.timeControlStatus != .paused && rate > 0 &&
                     !player.isExternalPlaybackActive && item.status == .readyToPlay &&
                     position.seconds >= 0 && item.duration.seconds - position.seconds > 0.15
+                let now = ProcessInfo.processInfo.systemUptime
+                guard progress.isStationary(at: position.seconds), active else {
+                    _ = progress.sample(now: now, time: position.seconds, active: active, ahead: 0)
+                    continue
+                }
                 let ahead = item.loadedTimeRanges.map(\.timeRangeValue)
                     .filter { CMTimeRangeContainsTime($0, time: position) }
                     .map { $0.end.seconds - position.seconds }.max() ?? 0
-                switch progress.sample(now: ProcessInfo.processInfo.systemUptime, time: position.seconds,
-                                       active: active, ahead: ahead) {
+                let idle = self.stream?.hasNoDemand == true
+                switch progress.sample(now: now, time: position.seconds, active: active, ahead: ahead, idle: idle) {
                 case .none: break
                 case .resume:
                     player.playImmediately(atRate: rate)
@@ -465,6 +477,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private var deliveredRanges = MediaByteRanges()
     private var nextTurn: [ObjectIdentifier: TimeInterval] = [:]
     var deliveredBytes: Int64 { queue.sync { delivered } }
+    var hasNoDemand: Bool { queue.sync { pending.isEmpty && reads.isEmpty } }
     // 读取窗口只属于当前播放会话，回读块仅按授权写入会话临时缓存。
     private var windows: [Window] = []
     private var pending: [AVAssetResourceLoadingRequest] = []

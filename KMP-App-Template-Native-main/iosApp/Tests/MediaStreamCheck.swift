@@ -41,6 +41,12 @@ struct MediaStreamCheck {
     }
 
     static func checkClock() {
+        var idle = PlaybackProgress()
+        precondition(idle.sample(now: 0, time: 76, active: true, ahead: 0, idle: true) == .none)
+        precondition(idle.sample(now: 0.5, time: 76, active: true, ahead: 0, idle: true) == .none)
+        precondition(idle.sample(now: 1.25, time: 76, active: true, ahead: 0, idle: true) == .reposition)
+        precondition(idle.sample(now: 1.5, time: 76, active: true, ahead: 1, idle: true) == .none)
+        precondition(idle.sample(now: 2, time: 76.5, active: true, ahead: 1, idle: true) == .none)
         var clock = PlaybackProgress()
         precondition(clock.sample(now: 0, time: 1322, active: true, ahead: 3) == .none)
         precondition(clock.sample(now: 1.5, time: 1322, active: true, ahead: 0) == .none)
@@ -299,7 +305,7 @@ struct MediaStreamCheck {
                 least = min(least, t - prior)
                 if t - prior < 1.75 {
                     let ranges = longItem.loadedTimeRanges.map { $0.timeRangeValue.end.seconds }
-                    log("LONG 2X low advance at \(sec)s: \(t - prior), rate \(dual.rate), buffered ends \(ranges)")
+                    log("LONG 2X low advance at \(sec)s: \(t - prior), rate \(dual.rate), status \(dual.timeControlStatus.rawValue), buffered ends \(ranges)")
                 }
             }
             prior = t
