@@ -7,6 +7,11 @@ import androidx.core.graphics.createBitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.rememberTransformableState
@@ -81,7 +86,12 @@ internal fun renderPage(file: File, index: Int, pdf: Boolean): Pair<Bitmap, Int>
 }
 
 @Composable
-internal fun DocumentPreview(preview: PreviewContent) {
+internal fun DocumentPreview(
+    preview: PreviewContent,
+    onTap: () -> Unit = {},
+    onStep: (Int) -> Unit = {},
+    placeholder: androidx.compose.ui.graphics.ImageBitmap? = null,
+) {
     val cache = LocalContext.current.cacheDir
     var index by remember(preview) { mutableIntStateOf(0) }
     var page by remember(preview) { mutableStateOf<Pair<Bitmap, Int>?>(null) }
@@ -115,16 +125,40 @@ internal fun DocumentPreview(preview: PreviewContent) {
         error != null -> Text(error.orEmpty())
         text != null -> Text(text.orEmpty(), Modifier.fillMaxWidth().heightIn(max = 280.dp)
             .verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall)
-        current == null -> CircularProgressIndicator()
+        current == null -> Box(contentAlignment = androidx.compose.ui.Alignment.Center) {
+            if (placeholder != null) Image(placeholder, null, Modifier.fillMaxSize())
+            CircularProgressIndicator()
+        }
         else -> {
             var scale by remember(current) { mutableFloatStateOf(1f) }
             var offset by remember(current) { mutableStateOf(Offset.Zero) }
+            var bounds by remember { mutableStateOf(IntSize.Zero) }
+            val photo = preview.kind == PreviewKind.Image
             val transform = rememberTransformableState { zoom, pan, _ ->
-                scale = (scale * zoom).coerceIn(1f, 5f)
-                offset = if (scale == 1f) Offset.Zero else offset + pan
+                scale = (scale * zoom).coerceIn(1f, 6f)
+                val x = bounds.width * (scale - 1f) / 2
+                val y = bounds.height * (scale - 1f) / 2
+                offset = Offset((offset.x + pan.x).coerceIn(-x, x), (offset.y + pan.y).coerceIn(-y, y))
             }
+            val latestStep by rememberUpdatedState(onStep)
+            val latestTap by rememberUpdatedState(onTap)
+            val area = if (photo) Modifier.fillMaxSize() else Modifier.fillMaxWidth().fillMaxHeight(.5f)
             Image(current.first.asImageBitmap(), preview.fileName,
-                Modifier.fillMaxWidth().fillMaxHeight(.5f).clipToBounds().transformable(transform)
+                area.clipToBounds().onSizeChanged { bounds = it }
+                    .pointerInput(current) {
+                        detectTapGestures(onDoubleTap = {
+                            scale = if (scale > 1f) 1f else 2.5f
+                            offset = Offset.Zero
+                        }, onTap = { latestTap() })
+                    }
+                    .pointerInput(current, scale == 1f) {
+                        if (!photo || scale != 1f) return@pointerInput
+                        var dx = 0f
+                        detectHorizontalDragGestures(onDragStart = { dx = 0f }, onDragEnd = {
+                            if (scale == 1f && kotlin.math.abs(dx) >= 56.dp.toPx()) latestStep(if (dx < 0) 1 else -1)
+                        }) { _, distance -> dx += distance }
+                    }
+                    .transformable(state = transform, canPan = { scale > 1f })
                     .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y))
             if (current.second > 1) Row {
                 TextButton(enabled = index > 0, onClick = { index-- }) { Text("上一页") }

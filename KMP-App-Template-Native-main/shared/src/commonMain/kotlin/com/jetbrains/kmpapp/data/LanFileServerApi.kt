@@ -36,6 +36,9 @@ import kotlinx.io.files.SystemFileSystem
 import io.ktor.utils.io.readLine
 import kotlinx.serialization.json.Json
 
+// Compressed input only. Native decoders subsample directly to a 192px cover.
+const val MAX_COVER_INPUT = 16 * 1024 * 1024
+
 class LanFileServerApi(
     private val json: Json,
     private val transport: (String, String?) -> HttpClient,
@@ -323,14 +326,14 @@ class LanFileServerApi(
 
     /** 仅在有预览权时按范围读取小图，拒绝超预算、版本变化或退回整文件的响应。 */
     internal suspend fun imageSample(server: PairedServer, item: FileItem): ByteArray? {
-        if (!item.rights.preview || item.isFolder || item.size !in 1L..2_097_152L) return null
+        if (!item.rights.preview || item.isFolder || item.size !in 1L..MAX_COVER_INPUT.toLong()) return null
         val range = "0-${item.size - 1}"
         return paired(server).prepareGet(streamUrl(server, item)) {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             header(HttpHeaders.Range, "bytes=$range")
             header(HttpHeaders.AcceptEncoding, "identity")
             if (item.etag.isNotBlank()) header(HttpHeaders.IfRange, "\"${item.etag.trim('"')}\"")
-            timeout { requestTimeoutMillis = 7000 }
+            timeout { requestTimeoutMillis = if (item.size > 2_097_152L) 15_000 else 7_000 }
         }.execute { response ->
             if (response.status.value != 206 ||
                 response.headers[HttpHeaders.ContentRange] != "bytes $range/${item.size}" ||

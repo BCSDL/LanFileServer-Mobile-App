@@ -43,11 +43,12 @@ class PreviewCompatibilityTest {
                 "/api/device" -> respond(metadata, headers = headersOf(HttpHeaders.ContentType, "application/json"))
                 "/api/thumbnail" -> respond("image", status)
                 "/api/stream" -> {
-                    assertEquals("bytes=0-4", request.headers[HttpHeaders.Range])
+                    val length = if (request.url.parameters["path"] == "/large.png") 5_000_000 else 5
+                    assertEquals("bytes=0-" + (length - 1), request.headers[HttpHeaders.Range])
                     assertEquals("\"v1\"", request.headers[HttpHeaders.IfRange])
-                    respond("image", status, headersOf(
-                        HttpHeaders.ContentRange to listOf("bytes 0-4/5"),
-                        HttpHeaders.ContentLength to listOf("5"),
+                    respond(ByteArray(length), status, headersOf(
+                        HttpHeaders.ContentRange to listOf("bytes 0-" + (length - 1) + "/" + length),
+                        HttpHeaders.ContentLength to listOf(length.toString()),
                     ))
                 }
                 else -> error("Unexpected request: $path")
@@ -116,9 +117,24 @@ class PreviewCompatibilityTest {
             assertFalse(repo.canAutoThumbnail(server, photo))
             assertTrue(repo.canAutoThumbnail(server, photo.copy(name = "report.txt")))
             val preview = repo.preview(server, photo)
-            assertTrue(preview.imageBase64.isEmpty())
+            assertTrue(preview.coverBytes == null)
             assertTrue(preview.streamUrl.endsWith("/api/stream?rootId=r&path=%2Fa%20b.png"))
             assertEquals(listOf("/api/device"), calls)
+        }
+
+    @Test
+    fun photoPagingFollowsVisibleOrderAndSkipsRestrictedItems() =
+        withServer("{}", HttpStatusCode.OK) { repo, calls ->
+            val original = repo.preview(server, photo)
+            val next = photo.copy(path = "/z.png")
+            val hidden = photo.copy(path = "/locked.png", rights = FileRights(preview = false))
+            val items = listOf(photo, hidden, photo.copy(path = "/other.png", rootId = "other"),
+                photo.copy(name = "doc.pdf", path = "/doc.pdf"), next)
+            assertEquals(next, repo.adjacentPhoto(items, original, 1))
+            assertEquals(photo, repo.adjacentPhoto(items, repo.preview(server, next), -1))
+            assertNull(repo.adjacentPhoto(items, original, -1))
+            assertNull(repo.adjacentPhoto(items.drop(1), original, 1))
+            assertTrue(calls.isEmpty())
         }
 
     @Test
@@ -127,9 +143,11 @@ class PreviewCompatibilityTest {
         val small = photo.copy(size = 5, etag = "v1")
         withServer(meta, HttpStatusCode.PartialContent) { repo, calls ->
             assertNull(repo.rowThumbnail(server, small.copy(rights = FileRights(preview = false))))
-            assertNull(repo.rowThumbnail(server, small.copy(size = 2_097_153)))
-            assertTrue(repo.rowThumbnail(server, small)?.imageBase64?.isNotEmpty() == true)
-            assertEquals(listOf("/api/device", "/api/stream"), calls)
+            assertNull(repo.rowThumbnail(server, small.copy(size = MAX_COVER_INPUT + 1L)))
+            assertTrue(repo.rowThumbnail(server, small)?.coverBytes?.isNotEmpty() == true)
+            val large = small.copy(path = "/large.png", size = 5_000_000)
+            assertEquals(5_000_000, repo.rowThumbnail(server, large)?.coverBytes?.size)
+            assertEquals(listOf("/api/device", "/api/stream", "/api/stream"), calls)
         }
         withServer(meta, HttpStatusCode.OK) { repo, _ ->
             assertNull(repo.rowThumbnail(server, small))
@@ -148,7 +166,7 @@ class PreviewCompatibilityTest {
         withServer("""{"deviceId":"demo"}""", HttpStatusCode.OK) { repo, calls ->
             assertTrue(repo.preview(server, photo).streamUrl.contains("/api/stream?"))
             assertTrue(calls.isEmpty())
-            assertTrue(repo.rowThumbnail(server, photo)?.imageBase64?.isNotEmpty() == true)
+            assertTrue(repo.rowThumbnail(server, photo)?.coverBytes?.isNotEmpty() == true)
             assertEquals(listOf("/api/device", "/api/thumbnail"), calls)
         }
 

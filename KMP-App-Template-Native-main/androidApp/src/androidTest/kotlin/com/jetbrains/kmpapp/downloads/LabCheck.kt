@@ -76,7 +76,7 @@ internal fun checkLab(context: Context, mode: String, scan: String?) = runBlocki
                     "png", "jpg" -> {
                         renderPage(file, 0, false).first.recycle()
                         val image = checkNotNull(repo.rowThumbnail(server, item))
-                        checkNotNull(decodeCover(Base64.decode(image.imageBase64, Base64.DEFAULT))).recycle()
+                        checkNotNull(decodeCover(checkNotNull(image.coverBytes))).recycle()
                     }
                     "docx", "pptx", "xlsx" -> check(OfficeText.read(file, ext).isNotBlank())
                     "mp4", "mov", "mp3", "wav" -> check(file.length() > 0)

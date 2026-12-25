@@ -1,5 +1,6 @@
 import AVFoundation
 import CryptoKit
+import CoreGraphics
 import Foundation
 import ImageIO
 import Security
@@ -94,13 +95,13 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private var etag: String?
     private var failure: String?
     private var remaining: Int64?
-    private var requestsLeft = 16
+    private var requestsLeft = 40
     var lastFailure: String? { queue.sync { failure } }
 
     init(url: URL, fileName: String, token: String, fingerprint: String, coverOnly: Bool = false) throws {
         guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
               !token.isEmpty else { throw MediaFailure("无效的 HTTPS 播放地址或配对信息") }
-        remaining = coverOnly ? 2 * 1024 * 1024 : nil
+        remaining = coverOnly ? 8 * 1024 * 1024 : nil
         let ext = (fileName as NSString).pathExtension.lowercased()
         let local = URL(string: "lanmedia://preview/item")!.appendingPathExtension(ext)
         asset = AVURLAsset(url: local)
@@ -115,7 +116,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         config.urlCache = nil
         config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = coverOnly ? 4 : 15
-        if coverOnly { config.timeoutIntervalForResource = 7 }
+        if coverOnly { config.timeoutIntervalForResource = 12 }
         let callbacks = OperationQueue()
         callbacks.maxConcurrentOperationCount = 1
         callbacks.underlyingQueue = queue
@@ -278,22 +279,29 @@ private actor CoverQueue {
 }
 
 extension MediaStream {
-    static func imageCover(base64: String) async throws -> CGImage? {
-        try await CoverQueue.shared.run {
-            guard let data = Data(base64Encoded: base64) else { return nil }
-            return scaledCover(data)
-        }
+    static func imageCover(data: Data) async throws -> CGImage? {
+        try await CoverQueue.shared.run { scaledCover(data) }
     }
 
     private static func scaledCover(_ data: Data) -> CGImage? {
-        guard data.count <= 2_097_152,
+        guard data.count <= 16 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 192
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    private static func isDarkFrame(_ image: CGImage) -> Bool {
+        var pixels = [UInt8](repeating: 0, count: 64)
+        return pixels.withUnsafeMutableBytes { raw in
+            guard let context = CGContext(data: raw.baseAddress, width: 8, height: 8, bitsPerComponent: 8,
+                bytesPerRow: 8, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+            return raw.allSatisfy { $0 < 22 }
+        }
     }
 
     static func cover(url: URL, fileName: String, token: String, fingerprint: String, video: Bool) async throws -> CGImage? {
@@ -305,7 +313,15 @@ extension MediaStream {
                     let generator = AVAssetImageGenerator(asset: stream.asset)
                     generator.appliesPreferredTrackTransform = true
                     generator.maximumSize = CGSize(width: 192, height: 192)
-                    return try await generator.image(at: .zero).image
+                    var fallback: CGImage?
+                    for seconds in [0, 1, 3] {
+                        try Task.checkCancellation()
+                        let time = CMTime(seconds: Double(seconds), preferredTimescale: 600)
+                        guard let image = try? await generator.image(at: time).image else { continue }
+                        if fallback == nil { fallback = image }
+                        if !isDarkFrame(image) { return image }
+                    }
+                    return fallback
                 }
                 let fields = try await stream.asset.load(.commonMetadata)
                 guard let artwork = fields.first(where: { $0.commonKey == .commonKeyArtwork }),

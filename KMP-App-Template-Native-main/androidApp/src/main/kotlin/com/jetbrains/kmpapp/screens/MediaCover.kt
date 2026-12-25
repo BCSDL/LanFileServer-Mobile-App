@@ -9,6 +9,7 @@ import android.os.SystemClock
 import androidx.core.graphics.scale
 import androidx.media3.extractor.metadata.id3.ApicFrame
 import androidx.media3.extractor.metadata.id3.Id3Decoder
+import com.jetbrains.kmpapp.data.MAX_COVER_INPUT
 import com.jetbrains.kmpapp.data.PreviewContent
 import com.jetbrains.kmpapp.data.PreviewKind
 import com.jetbrains.kmpapp.data.secureLanClient
@@ -26,7 +27,7 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-private const val MAX_BYTES = 2 * 1024 * 1024
+private const val MAX_BYTES = 8 * 1024 * 1024
 private const val BLOCK = 128 * 1024
 private const val EDGE = 192
 private val slots = Semaphore(2)
@@ -61,7 +62,19 @@ internal suspend fun mediaCover(preview: PreviewContent): Bitmap? = slots.withPe
 
 private fun MediaMetadataRetriever.videoFrame(): Bitmap? {
     if (Build.VERSION.SDK_INT >= 27) {
-        return getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, EDGE, EDGE)
+        var fallback: Bitmap? = null
+        for (time in longArrayOf(0, 1_000_000, 3_000_000)) {
+            val frame = runCatching {
+                getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, EDGE, EDGE)
+            }.getOrNull() ?: continue
+            if (fallback == null) fallback = frame
+            for (x in 1..4) for (y in 1..4) {
+                val pixel = frame.getPixel(frame.width * x / 5, frame.height * y / 5)
+                if (maxOf(android.graphics.Color.red(pixel), android.graphics.Color.green(pixel),
+                        android.graphics.Color.blue(pixel)) > 22) return frame
+            }
+        }
+        return fallback
     }
     val width = extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: return null
     val height = extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: return null
@@ -99,7 +112,7 @@ private fun CoverSource.id3Cover(): Bitmap? {
 }
 
 internal fun decodeCover(bytes: ByteArray): Bitmap? {
-    if (bytes.size > MAX_BYTES) return null
+    if (bytes.isEmpty() || bytes.size > MAX_COVER_INPUT) return null
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     if (options.outWidth <= 0 || options.outHeight <= 0) return null
@@ -115,7 +128,7 @@ private class CoverSource(private val preview: PreviewContent, private val job: 
     private val client = secureLanClient(
         url.newBuilder().encodedPath("/").query(null).build().toString(), preview.certificateFingerprint,
     )
-    private val deadline = SystemClock.elapsedRealtime() + 7000
+    private val deadline = SystemClock.elapsedRealtime() + 12_000
     private var requests = MAX_BYTES / BLOCK
     private var length = preview.size
     private var tag: String? = null

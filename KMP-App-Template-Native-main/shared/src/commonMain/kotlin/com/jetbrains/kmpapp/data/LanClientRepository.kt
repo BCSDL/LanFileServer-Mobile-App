@@ -1,7 +1,5 @@
 package com.jetbrains.kmpapp.data
 
-import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -129,6 +127,22 @@ class LanClientRepository(
     /** 只读取元数据。设备响应不能修改扫码或历史配对建立的信任。 */
     suspend fun getDevice(baseUrl: String): DeviceInfo {
         return api.getDevice(baseUrl)
+    }
+
+    internal suspend fun manualClaim(base: String, code: String): String {
+        val verified = verifyManualPairing(base, code)
+        val expected = LanCertificatePins.expected(base)
+        require(expected == null || expected == verified.pin) { "配对期间服务器证书发生变化" }
+        val device = api.probeDevice(base, verified.pin)
+        require(device.deviceId.isNotBlank() && device.certificateFingerprint?.lowercase() == verified.pin) {
+            "设备身份不匹配"
+        }
+        require(storage.servers().none { (it.serverId == device.deviceId || it.baseUrl.trimEnd('/') == base) &&
+            (it.serverId != device.deviceId || LanCertificatePins.normalizeFingerprint(it.certificateFingerprint) != verified.pin) }) {
+            "服务器证书已变化，请核对设备身份后再配对"
+        }
+        rememberCertificatePin(base, verified.pin)
+        return verified.claim
     }
 
     /** 提交配对请求，并保存用户当前设置的客户端名称。 */
@@ -274,6 +288,22 @@ class LanClientRepository(
         return item.rights.preview && !item.isFolder && previewKind(item) != null
     }
 
+    fun isPhoto(item: FileItem): Boolean = canPreview(item) && previewKind(item) == PreviewKind.Image
+
+    /** 仅在当前排序、当前目录中浏览获准预览的图片，不跨越共享根。 */
+    fun adjacentPhoto(files: List<FileItem>, preview: PreviewContent, step: Int): FileItem? {
+        if (preview.kind != PreviewKind.Image || step !in listOf(-1, 1)) return null
+        val index = files.indexOfFirst { it.rootId == preview.rootId && it.path == preview.path && isPhoto(it) }
+        if (index < 0) return null
+        var i = index + step
+        while (i in files.indices) {
+            val file = files[i]
+            if (file.rootId == preview.rootId && isPhoto(file)) return file
+            i += step
+        }
+        return null
+    }
+
     fun canAutoThumbnail(server: PairedServer, item: FileItem): Boolean {
         if (item.isFolder || !item.rights.preview) return false
         return when (previewKind(item)) {
@@ -283,7 +313,6 @@ class LanClientRepository(
         }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     suspend fun preview(server: PairedServer, item: FileItem): PreviewContent {
         require(item.rights.preview) { "没有预览权限" }
         require(!item.isFolder) { "请选择文件预览" }
@@ -338,7 +367,7 @@ class LanClientRepository(
                     rootId = item.rootId,
                     path = item.path,
                     size = item.size,
-                    imageBase64 = Base64.encode(imageThumbnail(server, item, 256) ?: return null),
+                    coverBytes = imageThumbnail(server, item, 256) ?: return null,
                 )
                 PreviewKind.Text -> PreviewContent(
                     fileName = item.name,

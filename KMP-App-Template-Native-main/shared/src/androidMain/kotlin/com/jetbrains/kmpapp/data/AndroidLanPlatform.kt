@@ -180,7 +180,7 @@ fun secureLanClient(base: String, fingerprint: String?): okhttp3.OkHttpClient {
     return builder.build()
 }
 
-private fun X509Certificate.sha256Fingerprint(): String {
+internal fun X509Certificate.sha256Fingerprint(): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(encoded)
     return digest.joinToString("") { byte -> "%02x".format(byte) }
 }

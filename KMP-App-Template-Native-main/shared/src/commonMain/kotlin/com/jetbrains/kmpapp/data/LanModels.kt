@@ -206,7 +206,7 @@ data class PreviewContent(
     val path: String = "",
     val size: Long = 0,
     val text: String = "",
-    val imageBase64: String = "",
+    val coverBytes: ByteArray? = null,
     val streamUrl: String = "",
     val bearerToken: String = "",
     val certificateFingerprint: String = "",

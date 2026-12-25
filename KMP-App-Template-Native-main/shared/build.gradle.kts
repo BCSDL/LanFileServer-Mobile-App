@@ -39,6 +39,7 @@ kotlin {
     sourceSets {
         androidMain.dependencies {
             implementation(libs.ktor.client.okhttp)
+            implementation("org.bouncycastle:bcprov-jdk18on:1.87")
         }
         iosMain {
             languageSettings.optIn("kotlinx.cinterop.ExperimentalForeignApi")

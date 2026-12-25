@@ -122,6 +122,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.jetbrains.kmpapp.data.FileItem
@@ -143,7 +151,7 @@ import com.google.zxing.common.HybridBinarizer
 import org.koin.compose.viewmodel.koinViewModel
 import java.io.File
 import java.net.URLConnection
-import android.util.Base64
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -157,9 +165,17 @@ fun LanFileClientScreen() {
     val viewModel: LanFileClientViewModel = koinViewModel()
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    // Only decoded small covers, never credentials or originals. Scope to this directory and access policy.
+    val cache = remember(state.selectedServer, state.breadcrumbs, state.protectedView) {
+        LruCache<FileItem, Pair<ImageBitmap, PreviewKind>>(72)
+    }
+    LaunchedEffect(cache, state.files) {
+        val allowed = state.files.filter { it.rights.preview }.toHashSet()
+        cache.snapshot().keys.filterNot { it in allowed }.forEach { cache.remove(it) }
+    }
     val listState = rememberLazyListState()
     val uiScope = rememberCoroutineScope()
-    var showScanner by remember { mutableStateOf(false) }
+    var showScanner by rememberSaveable { mutableStateOf(false) }
     var pickupLink by remember { mutableStateOf<Uri?>(null) }
     val queue = (context.applicationContext as LanFileServerApp).downloads
     val transfers by queue.tasks.collectAsStateWithLifecycle()
@@ -386,6 +402,25 @@ fun LanFileClientScreen() {
 
         state.preview?.let { preview ->
             val previewItem = state.files.firstOrNull { it.path == preview.path && it.rootId == preview.rootId } ?: return@let
+            if (preview.kind == PreviewKind.Image || preview.kind == PreviewKind.Video) {
+                val next = viewModel.adjacentPhoto(1)
+                val previous = viewModel.adjacentPhoto(-1)
+                LaunchedEffect(cache, preview, next) {
+                    if (next == null || next.size > 6 * 1024 * 1024 || cache.get(next) != null || state.protectedView) return@LaunchedEffect
+                    delay(500)
+                    val bytes = viewModel.rowThumbnail(next)?.coverBytes ?: return@LaunchedEffect
+                    val small = withContext(Dispatchers.Default) { decodeCover(bytes)?.asImageBitmap() }
+                    if (small != null) cache.put(next, small to PreviewKind.Image)
+                }
+                MediaWindow(preview, state.viewerLabel, cache.get(previewItem)?.first, previous != null, next != null,
+                    onStep = { step -> viewModel.adjacentPhoto(step)?.let { viewModel.previewFile(it) } },
+                    onDownload = if (!previewItem.rights.download) null else ({
+                        viewModel.closePreview()
+                        download(listOf(previewItem))
+                    }),
+                    onDismiss = viewModel::closePreview)
+                return@let
+            }
             PreviewDialog(
                 viewer = state.viewerLabel,
                 allowDownload = previewItem.rights.download,
@@ -570,21 +605,30 @@ fun LanFileClientScreen() {
                     }
                     items(state.files, key = { "file:${state.selectedServerId}:${it.fileKey()}" }) { item ->
                         val key = item.fileKey()
-                        var thumb by remember(state.selectedServerId, item) { mutableStateOf<PreviewContent?>(null) }
-                        var cover by remember(state.selectedServerId, item) { mutableStateOf<ImageBitmap?>(null) }
-                        LaunchedEffect(state.selectedServerId, item) {
-                            if (item.isFolder) return@LaunchedEffect
+                        var thumb by remember(cache, item) { mutableStateOf<PreviewContent?>(null) }
+                        var cover by remember(cache, item) { mutableStateOf<ImageBitmap?>(null) }
+                        LaunchedEffect(cache, item) {
+                            if (item.isFolder || !item.rights.preview) return@LaunchedEffect
+                            cache.get(item)?.let { (bitmap, kind) ->
+                                if (kind != PreviewKind.Image) thumb = PreviewContent(item.name, kind)
+                                cover = bitmap
+                                return@LaunchedEffect
+                            }
                             delay(130)
                             val result = viewModel.rowThumbnail(item) ?: return@LaunchedEffect
-                            if (result.kind == PreviewKind.Image) {
-                                cover = withContext(Dispatchers.Default) {
-                                    decodeCover(Base64.decode(result.imageBase64, Base64.DEFAULT))?.asImageBitmap()
+                            val bitmap = when (result.kind) {
+                                PreviewKind.Image -> withContext(Dispatchers.Default) {
+                                    result.coverBytes?.let(::decodeCover)?.asImageBitmap()
                                 }
-                            } else if (result.kind == PreviewKind.Video || result.kind == PreviewKind.Audio) {
-                                thumb = PreviewContent(item.name, result.kind)
-                                cover = mediaCover(result)?.asImageBitmap()
-                            } else {
-                                thumb = result
+                                PreviewKind.Video, PreviewKind.Audio -> {
+                                    thumb = PreviewContent(item.name, result.kind)
+                                    mediaCover(result)?.asImageBitmap()
+                                }
+                                else -> { thumb = result; null }
+                            }
+                            if (bitmap != null) {
+                                cache.put(item, bitmap to result.kind)
+                                cover = bitmap
                             }
                         }
                         Box(Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()
@@ -1648,7 +1692,7 @@ private fun FileThumb(
                 thumbnail?.kind == PreviewKind.Text -> "TXT"
                 thumbnail?.kind == PreviewKind.Audio || thumbnail?.kind == PreviewKind.Video ->
                     item.name.substringAfterLast('.').take(5).uppercase()
-                canPreview -> "VIEW"
+                canPreview -> item.name.substringAfterLast('.', "VIEW").take(5).uppercase()
                 else -> "FILE"
             },
             style = MaterialTheme.typography.labelSmall,
@@ -1706,7 +1750,8 @@ private fun PreviewDialog(
             ) {
                 Text(preview.fileName, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 when (preview.kind) {
-                    PreviewKind.Image, PreviewKind.Pdf -> DocumentPreview(preview)
+                    PreviewKind.Image, PreviewKind.Video -> Unit // handled by MediaWindow
+                    PreviewKind.Pdf -> DocumentPreview(preview)
                     PreviewKind.Text -> {
                         Text(
                             preview.text,
@@ -1717,14 +1762,13 @@ private fun PreviewDialog(
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    PreviewKind.Video,
                     PreviewKind.Audio -> {
                         StreamPlayer(
                             preview = preview,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f, fill = false)
-                                .size(width = 320.dp, height = if (preview.kind == PreviewKind.Audio) 224.dp else 320.dp),
+                                .size(width = 320.dp, height = 224.dp),
                         )
                     }
                     PreviewKind.Office -> {
@@ -1757,6 +1801,52 @@ private fun PreviewDialog(
     }
 }
 
+@Composable
+private fun MediaWindow(
+    preview: PreviewContent, viewer: String, placeholder: ImageBitmap?, previous: Boolean, next: Boolean,
+    onStep: (Int) -> Unit, onDownload: (() -> Unit)?, onDismiss: () -> Unit,
+) {
+    val photo = preview.kind == PreviewKind.Image
+    var immersive by rememberSaveable { mutableStateOf(false) }
+    Dialog(onDismissRequest = { if (immersive) immersive = false else onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val view = LocalView.current
+        DisposableEffect(immersive, view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            val bars = window?.let { WindowCompat.getInsetsController(it, view) }
+            if (immersive) bars?.hide(WindowInsetsCompat.Type.systemBars())
+            onDispose { bars?.show(WindowInsetsCompat.Type.systemBars()) }
+        }
+        Surface(modifier = Modifier.fillMaxSize(), color = Color.Black, contentColor = Color.White) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(Modifier.fillMaxSize().then(if (immersive) Modifier else Modifier.safeDrawingPadding())) {
+                    if (!immersive) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭") }
+                        Text(preview.fileName, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (onDownload != null) TextButton(onClick = onDownload) { Text("下载", color = Color.White) }
+                        TextButton(onClick = { immersive = true }) { Text("全屏", color = Color.White) }
+                    }
+                    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                        if (photo) DocumentPreview(preview, onTap = { immersive = !immersive }, onStep = onStep, placeholder = placeholder)
+                        else StreamPlayer(preview, Modifier.fillMaxSize(), immersive)
+                    }
+                    if (!immersive && photo && (previous || next)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            IconButton(enabled = previous, onClick = { onStep(-1) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "上一张") }
+                            IconButton(enabled = next, onClick = { onStep(1) }) { Icon(Icons.AutoMirrored.Filled.ArrowForward, "下一张") }
+                        }
+                    }
+                }
+                if (immersive) IconButton(onClick = { immersive = false },
+                    modifier = Modifier.align(Alignment.TopStart).safeDrawingPadding().background(Color.Black.copy(alpha = .5f))) {
+                    Icon(Icons.Default.Close, "退出全屏")
+                }
+                ViewerMark(viewer, Modifier.matchParentSize())
+            }
+        }
+    }
+}
+
 private class PlaybackBookmark {
     var position = 0L
     var playing = true
@@ -1768,10 +1858,16 @@ private class PlaybackBookmark {
 private fun StreamPlayer(
     preview: PreviewContent,
     modifier: Modifier = Modifier,
+    immersive: Boolean = false,
 ) {
     val context = LocalContext.current
     var attempt by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
-    val bookmark = remember(preview) { PlaybackBookmark() }
+    val bookmark = rememberSaveable(preview, saver = androidx.compose.runtime.saveable.listSaver(
+        save = { value: PlaybackBookmark -> listOf(value.position, value.playing, value.speed) },
+        restore = { saved -> PlaybackBookmark().apply {
+            position = saved[0] as Long; playing = saved[1] as Boolean; speed = saved[2] as Float
+        } },
+    )) { PlaybackBookmark() }
     var software by remember(preview) { mutableStateOf(false) }
     val result = remember(preview, attempt, software) { runCatching { createStreamPlayer(context, preview, software) } }
     val player = result.getOrNull()
@@ -1820,7 +1916,7 @@ private fun StreamPlayer(
         }
     }
     Column(modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        if (!immersive) Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = software, onCheckedChange = { software = it })
             Text("优先本机软解", style = MaterialTheme.typography.labelSmall)
         }
@@ -1859,51 +1955,77 @@ private fun QrScannerDialog(
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     val found = remember { AtomicBoolean(false) }
+    val provider = remember { ProcessCameraProvider.getInstance(context) }
+    val analysis = remember { ImageAnalysis.Builder()
+        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build() }
+    val cameraPreview = remember { Preview.Builder().build() }
+    DisposableEffect(provider) {
+        onDispose {
+            found.set(true)
+            analysis.clearAnalyzer()
+            if (provider.isDone) runCatching { provider.get().unbind(cameraPreview, analysis) }
+            executor.shutdownNow()
+        }
+    }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Card(shape = RoundedCornerShape(8.dp)) {
             Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.widthIn(max = 660.dp).safeDrawingPadding().padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text("扫描配对码或取件码", style = MaterialTheme.typography.titleMedium)
                 AndroidView(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .size(width = 320.dp, height = 420.dp),
+                        .weight(1f)
+                        .heightIn(max = 650.dp),
                     factory = { viewContext ->
                         PreviewView(viewContext).also { previewView ->
-                            val cameraProviderFuture = ProcessCameraProvider.getInstance(viewContext)
-                            cameraProviderFuture.addListener(
+                            previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+                            fun rotate() {
+                                val orientation = previewView.display?.rotation ?: return
+                                cameraPreview.targetRotation = orientation
+                                analysis.targetRotation = orientation
+                            }
+                            val displays = viewContext.getSystemService(android.hardware.display.DisplayManager::class.java)
+                            val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+                                override fun onDisplayChanged(id: Int) = rotate()
+                                override fun onDisplayAdded(id: Int) = Unit
+                                override fun onDisplayRemoved(id: Int) = Unit
+                            }
+                            previewView.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                                override fun onViewAttachedToWindow(v: android.view.View) {
+                                    displays?.registerDisplayListener(listener, null)
+                                    rotate()
+                                }
+                                override fun onViewDetachedFromWindow(v: android.view.View) {
+                                    displays?.unregisterDisplayListener(listener)
+                                }
+                            })
+                            provider.addListener(
                                 {
-                                    runCatching {
-                                        val cameraProvider = cameraProviderFuture.get()
-                                        val preview = Preview.Builder().build().also {
-                                            it.setSurfaceProvider(previewView.surfaceProvider)
-                                        }
-                                        val analyzer = ImageAnalysis.Builder()
-                                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                            .build()
-
-                                        analyzer.setAnalyzer(executor) { imageProxy ->
+                                    if (!found.get()) runCatching {
+                                        val cameraProvider = provider.get()
+                                        rotate()
+                                        cameraPreview.setSurfaceProvider(previewView.surfaceProvider)
+                                        analysis.setAnalyzer(executor) { imageProxy ->
                                             if (found.get()) {
                                                 imageProxy.close()
                                                 return@setAnalyzer
                                             }
 
-                                            val text = decodeQrCode(imageProxy)
-                                            imageProxy.close()
+                                            val text = try { decodeQrCode(imageProxy) } finally { imageProxy.close() }
                                             if (text != null && found.compareAndSet(false, true)) {
                                                 previewView.post { onCode(text) }
                                             }
                                         }
 
-                                        cameraProvider.unbindAll()
                                         cameraProvider.bindToLifecycle(
                                             lifecycleOwner,
                                             CameraSelector.DEFAULT_BACK_CAMERA,
-                                            preview,
-                                            analyzer,
+                                            cameraPreview,
+                                            analysis,
                                         )
                                     }.onFailure {
                                         previewView.post { onError("无法启动相机：${it.message ?: "未知错误"}") }
@@ -1914,11 +2036,7 @@ private fun QrScannerDialog(
                         }
                     },
                 )
-                Text(
-                    "请让二维码完整进入画面，保持清晰即可自动识别。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
                 OutlinedButton(onClick = onDismiss) {
                     Text("取消")
                 }

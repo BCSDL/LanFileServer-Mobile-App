@@ -19,6 +19,7 @@ import com.jetbrains.kmpapp.data.SortDirection
 import com.jetbrains.kmpapp.data.ThemeMode
 import com.jetbrains.kmpapp.data.UploadFile
 import com.jetbrains.kmpapp.data.fileKey
+import com.jetbrains.kmpapp.data.manualDigits
 import com.jetbrains.kmpapp.data.withScannedPairing
 import com.jetbrains.kmpapp.data.withoutLocalCopy
 import com.rickclephas.kmp.nativecoroutines.NativeCoroutinesState
@@ -46,6 +47,7 @@ class LanFileClientViewModel(
     // SwiftUI 的 @StateViewModel 依赖此作用域接收状态变更，包括扫码后的表单回填。
     private val _state = MutableStateFlow(viewModelScope, repository.initialState())
     private val thumbnailSlots = Semaphore(3)
+    private val largeImageSlot = Semaphore(1)
     private var pairEventsJob: Job? = null
     private var serverEventsJob: Job? = null
     private var downloadWorkerJob: Job? = null
@@ -138,6 +140,9 @@ class LanFileClientViewModel(
     fun checkServer() = launchAction {
         val snapshot = _state.value
         val baseUrl = repository.pairingEndpoint(snapshot)
+        if (snapshot.scannedTicket == null && snapshot.pairCode.manualDigits() != null) {
+            error("手动配对请直接点「提交配对」，提交时将自动校验设备身份")
+        }
         val device = repository.getDevice(baseUrl)
         _state.update {
             if (it.scannedTicket != snapshot.scannedTicket || it.manualHost != snapshot.manualHost) return@update it
@@ -160,12 +165,14 @@ class LanFileClientViewModel(
             "已有待审批的配对请求，请等待 Windows 端处理或刷新审批状态"
         }
         val baseUrl = repository.pairingEndpoint(snapshot)
+        val manual = if (snapshot.scannedTicket == null) pairCode.manualDigits() else null
+        val credential = if (manual != null) repository.manualClaim(baseUrl, manual) else pairCode
         val current = _state.value
         require(current.scannedTicket == snapshot.scannedTicket && current.manualHost == snapshot.manualHost &&
             current.manualPort == snapshot.manualPort && current.pairCode == snapshot.pairCode) {
             "配对信息已更改，请重新提交"
         }
-        val response = repository.requestPairing(baseUrl, pairCode, snapshot.clientId, snapshot.clientName)
+        val response = repository.requestPairing(baseUrl, credential, snapshot.clientId, snapshot.clientName)
         _state.update {
             it.copy(
                 pendingBaseUrl = baseUrl,
@@ -529,8 +536,15 @@ class LanFileClientViewModel(
         fun current() = _state.value.let { it.selectedServer == server && item in it.files }
         return thumbnailSlots.withPermit {
             if (!current()) return@withPermit null
-            repository.rowThumbnail(server, item)?.takeIf { current() }
+            suspend fun load() = if (current()) repository.rowThumbnail(server, item)?.takeIf { current() } else null
+            if (item.size > 2_097_152L && repository.isPhoto(item)) largeImageSlot.withPermit { load() }
+            else load()
         }
+    }
+
+    fun adjacentPhoto(step: Int): FileItem? {
+        val state = _state.value
+        return repository.adjacentPhoto(state.files, state.preview ?: return null, step)
     }
 
     fun previewFile(item: FileItem) = launchAction(showLoading = false) {

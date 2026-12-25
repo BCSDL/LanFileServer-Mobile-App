@@ -209,7 +209,7 @@ private fun lanClient(json: Json, expectedHost: String, expectedPort: Int, expec
     }
 
 @OptIn(ExperimentalForeignApi::class, UnsafeNumber::class, ExperimentalUnsignedTypes::class)
-private fun platform.Foundation.NSURLAuthenticationChallenge.leafCertificateSha256(): String? {
+internal fun platform.Foundation.NSURLAuthenticationChallenge.leafCertificateSha256(): String? {
     if (protectionSpace.authenticationMethod != NSURLAuthenticationMethodServerTrust) return null
     val trust = protectionSpace.serverTrust ?: return null
     val certificate = SecTrustGetCertificateAtIndex(trust, 0) ?: return null

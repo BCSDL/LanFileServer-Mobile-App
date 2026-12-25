@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		C45BF1100111BAF917AB1222 /* SRP in Frameworks */ = {isa = PBXBuildFile; productRef = C45BF1100111BAF917AB1221 /* SRP */; };
 		058557BB273AAA24004C7B11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 058557BA273AAA24004C7B11 /* Assets.xcassets */; };
 		058557D9273AAEEB004C7B11 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 058557D8273AAEEB004C7B11 /* Preview Assets.xcassets */; };
 		2152FB042600AC8F00CF470E /* iOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2152FB032600AC8F00CF470E /* iOSApp.swift */; };
@@ -39,6 +40,7 @@
 				EB049AFF2C1AEB680032A688 /* KMPObservableViewModelCore in Frameworks */,
 				EB049B012C1AEB680032A688 /* KMPObservableViewModelSwiftUI in Frameworks */,
 				EB50C4922BE0EB69005DE781 /* KMPNativeCoroutinesCore in Frameworks */,
+				C45BF1100111BAF917AB1222 /* SRP in Frameworks */,
 				EB50C4902BE0EB69005DE781 /* KMPNativeCoroutinesAsync in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -119,6 +121,7 @@
 			);
 			name = iosApp;
 			packageProductDependencies = (
+				C45BF1100111BAF917AB1221 /* SRP */,
 				EB50C48F2BE0EB69005DE781 /* KMPNativeCoroutinesAsync */,
 				EB50C4912BE0EB69005DE781 /* KMPNativeCoroutinesCore */,
 				EB049AFE2C1AEB680032A688 /* KMPObservableViewModelCore */,
@@ -154,6 +157,7 @@
 			);
 			mainGroup = 7555FF72242A565900829871;
 			packageReferences = (
+				C45BF1100111BAF917AB1220 /* swift-srp */,
 				EB50C48E2BE0EB69005DE781 /* XCRemoteSwiftPackageReference "KMP-NativeCoroutines" */,
 				EB049AFD2C1AEB680032A688 /* XCRemoteSwiftPackageReference "KMP-ObservableViewModel" */,
 			);
@@ -412,6 +416,11 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		C45BF1100111BAF917AB1220 /* swift-srp */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/adam-fowler/swift-srp.git";
+			requirement = { kind = exactVersion; version = 2.4.1; };
+		};
 		EB049AFD2C1AEB680032A688 /* XCRemoteSwiftPackageReference "KMP-ObservableViewModel" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/rickclephas/KMP-ObservableViewModel";
@@ -431,6 +440,11 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		C45BF1100111BAF917AB1221 /* SRP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C45BF1100111BAF917AB1220 /* swift-srp */;
+			productName = SRP;
+		};
 		EB049AFE2C1AEB680032A688 /* KMPObservableViewModelCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = EB049AFD2C1AEB680032A688 /* XCRemoteSwiftPackageReference "KMP-ObservableViewModel" */;

@@ -3,6 +3,7 @@ import SwiftUI
 import Combine
 import UIKit
 import AVFoundation
+import ImageIO
 import AVKit
 import QuickLook
 import PDFKit
@@ -117,6 +118,7 @@ struct ListView: View {
     @State private var exportBatch: ExportBatch?
     @State private var exportTempDirectory: URL?
     @State private var isPreparingExport = false
+    @State private var covers = RowCovers()
 
     var body: some View {
         let state = viewModel.state
@@ -197,6 +199,9 @@ struct ListView: View {
                 }
                 .padding()
             }
+            .environmentObject(covers)
+            .onChange(of: state.selectedServerId) { _ in covers = RowCovers() }
+            .onChange(of: state.files) { _ in covers = RowCovers() }
             .navigationTitle("LanFileServer")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: state.activeDownloadCount) { count in
@@ -219,7 +224,7 @@ struct ListView: View {
                 )
                 .ignoresSafeArea()
             }
-            .sheet(
+            .fullScreenCover(
                 isPresented: Binding(
                     get: { state.preview != nil },
                     set: { isPresented in
@@ -231,9 +236,31 @@ struct ListView: View {
             ) {
                 if let preview = viewModel.state.preview {
                     let rights = state.files.first(where: { $0.rootId == preview.rootId && $0.path == preview.path })?.rights
-                    PreviewSheet(preview: preview,
-                                 allowExternal: rights?.download == true && rights?.requireApproval == false && !state.protectedView,
-                                 onClose: viewModel.closePreview)
+                    Group {
+                        if preview.kind.name == "Image" || preview.kind.name == "Video" {
+                            let item = state.files.first { $0.rootId == preview.rootId && $0.path == preview.path }
+                            let next = viewModel.adjacentPhoto(step: 1)
+                            OriginalViewer(preview: preview, previous: viewModel.adjacentPhoto(step: -1), next: next,
+                                           move: { viewModel.previewFile(item: $0) }, close: viewModel.closePreview,
+                                           placeholder: item.flatMap { covers.get($0) })
+                                .task(id: next) {
+                                    guard let next, !state.protectedView, next.size <= 6_291_456,
+                                          covers.get(next) == nil else { return }
+                                    do {
+                                        try await Task.sleep(nanoseconds: 500_000_000)
+                                        guard let result = try await viewModel.rowThumbnail(item: next),
+                                              let data = CoverBridge().data(preview: result),
+                                              let image = try await MediaStream.imageCover(data: data),
+                                              !Task.isCancelled else { return }
+                                        covers.put(UIImage(cgImage: image), next)
+                                    } catch { return }
+                                }
+                        } else {
+                            PreviewSheet(preview: preview,
+                                         allowExternal: rights?.download == true && rights?.requireApproval == false && !state.protectedView,
+                                         onClose: viewModel.closePreview)
+                        }
+                    }
                         .modifier(ScreenProtection(enabled: state.protectedView, viewer: state.viewerLabel))
                         .preferredColorScheme(state.themeMode.colorScheme)
                 }
@@ -957,6 +984,7 @@ private struct FileRow: View {
 }
 
 private struct FileThumb: View {
+    @EnvironmentObject private var covers: RowCovers
     let item: FileItem
     let load: () async -> PreviewContent?
     @State private var thumbnail: UIImage?
@@ -989,12 +1017,17 @@ private struct FileThumb: View {
         .frame(width: 48, height: 48)
         .accessibilityHidden(true)
         .task {
-            guard item.type != "folder", thumbnail == nil else { return }
+            guard item.type != "folder", item.rights.preview, thumbnail == nil else { return }
+            if let image = covers.get(item) {
+                thumbnail = image
+                return
+            }
             do { try await Task.sleep(nanoseconds: 130_000_000) } catch { return }
             guard let source = await load(), !Task.isCancelled else { return }
             kind = source.kind.name
             if source.kind.name == "Image",
-               let frame = try? await MediaStream.imageCover(base64: source.imageBase64), !Task.isCancelled {
+               let data = CoverBridge().data(preview: source),
+               let frame = try? await MediaStream.imageCover(data: data), !Task.isCancelled {
                 thumbnail = UIImage(cgImage: frame)
             } else if (kind == "Video" || kind == "Audio"), let url = URL(string: source.streamUrl),
                       let frame = try? await MediaStream.cover(url: url, fileName: source.fileName,
@@ -1002,6 +1035,7 @@ private struct FileThumb: View {
                         video: source.kind.name == "Video"), !Task.isCancelled {
                 thumbnail = UIImage(cgImage: frame)
             }
+            if let thumbnail, !Task.isCancelled { covers.put(thumbnail, item) }
         }
         .onDisappear { thumbnail = nil }
     }
@@ -1154,6 +1188,159 @@ private struct PreviewFrame<Content: View>: View {
     }
 }
 
+/// One zoom surface per original, fitted to the available viewport even after rotation.
+private struct ZoomPhoto: UIViewRepresentable {
+    let image: UIImage
+    let step: (Int32) -> Void
+    let toggle: () -> Void
+
+    func makeUIView(context: Context) -> ZoomSurface { ZoomSurface() }
+    func updateUIView(_ view: ZoomSurface, context: Context) {
+        view.step = step
+        view.toggle = toggle
+        view.show(image)
+    }
+
+    final class ZoomSurface: UIScrollView, UIScrollViewDelegate {
+        private let photo = UIImageView()
+        private var fitted = CGSize.zero
+        var step: ((Int32) -> Void)?
+        var toggle: (() -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            delegate = self
+            maximumZoomScale = 6
+            showsHorizontalScrollIndicator = false
+            showsVerticalScrollIndicator = false
+            contentInsetAdjustmentBehavior = .never
+            photo.contentMode = .scaleAspectFit
+            addSubview(photo)
+            let double = UITapGestureRecognizer(target: self, action: #selector(enlarge(_:)))
+            double.numberOfTapsRequired = 2
+            let single = UITapGestureRecognizer(target: self, action: #selector(tap))
+            single.require(toFail: double)
+            addGestureRecognizer(single)
+            addGestureRecognizer(double)
+            for direction: UISwipeGestureRecognizer.Direction in [.left, .right] {
+                let swipe = UISwipeGestureRecognizer(target: self, action: #selector(move(_:)))
+                swipe.direction = direction
+                addGestureRecognizer(swipe)
+            }
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        func show(_ image: UIImage) {
+            guard photo.image !== image else { return }
+            photo.image = image
+            fitted = .zero
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let size = photo.image?.size, size.width > 0, size.height > 0, bounds.width > 0,
+                  bounds.height > 0, fitted != bounds.size else { return }
+            fitted = bounds.size
+            setZoomScale(1, animated: false)
+            let factor = min(bounds.width / size.width, bounds.height / size.height)
+            photo.frame = CGRect(x: 0, y: 0, width: size.width * factor, height: size.height * factor)
+            contentSize = photo.frame.size
+            scrollViewDidZoom(self)
+            contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
+        }
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo }
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            let x = max(0, (bounds.width - photo.frame.width) / 2)
+            let y = max(0, (bounds.height - photo.frame.height) / 2)
+            contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+            panGestureRecognizer.isEnabled = zoomScale > 1
+        }
+        @objc private func tap() { toggle?() }
+        @objc private func move(_ gesture: UISwipeGestureRecognizer) {
+            if zoomScale <= 1 { step?(gesture.direction == .left ? 1 : -1) }
+        }
+        @objc private func enlarge(_ gesture: UITapGestureRecognizer) {
+            if zoomScale > 1 { setZoomScale(1, animated: true); return }
+            let point = gesture.location(in: photo)
+            let size = CGSize(width: bounds.width / 2.5, height: bounds.height / 2.5)
+            zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                            width: size.width, height: size.height), animated: true)
+        }
+    }
+}
+
+private struct OriginalViewer: View {
+    let preview: PreviewContent
+    let previous: FileItem?
+    let next: FileItem?
+    let move: (FileItem) -> Void
+    let close: () -> Void
+    let placeholder: UIImage?
+    @State private var immersive = false
+
+    private func step(_ direction: Int32) {
+        if let item = direction == 1 ? next : previous { move(item) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !immersive {
+                HStack {
+                    Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44) }
+                        .accessibilityLabel("关闭").keyboardShortcut(.cancelAction)
+                    Text(preview.fileName).font(.headline).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button { immersive = true } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
+                    }.accessibilityLabel("全屏")
+                }.padding(.horizontal, 8)
+            }
+            Group {
+                if preview.kind.name == "Video" {
+                    MediaPreview(preview: preview, immersive: immersive)
+                } else {
+                    AuthenticatedDocumentPreview(preview: preview, placeholder: placeholder, step: step,
+                                                 toggle: { immersive.toggle() })
+                        .id(preview.streamUrl)
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !immersive && (previous != nil || next != nil) {
+                HStack(spacing: 48) {
+                    Button { step(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                        .disabled(previous == nil).accessibilityLabel("上一张")
+                    Button { step(1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
+                        .disabled(next == nil).accessibilityLabel("下一张")
+                }
+            }
+        }
+        .background(Color.black.ignoresSafeArea()).foregroundStyle(.white).tint(.white)
+        .overlay(alignment: .topLeading) {
+            if immersive {
+                Button { immersive = false } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .frame(width: 44, height: 44).background(.black.opacity(0.6), in: Circle())
+                }.tint(.white).accessibilityLabel("退出全屏").padding(6)
+            }
+        }
+        .statusBarHidden(immersive)
+        .accessibilityAction(.escape, close)
+    }
+}
+
+private final class RowCovers: ObservableObject {
+    private let images = NSCache<FileItem, UIImage>()
+    init() {
+        images.countLimit = 72
+        images.totalCostLimit = 12 * 1024 * 1024
+    }
+    func get(_ item: FileItem) -> UIImage? { item.rights.preview ? images.object(forKey: item) : nil }
+    func put(_ image: UIImage, _ item: FileItem) {
+        guard item.rights.preview else { return }
+        images.setObject(image, forKey: item, cost: Int(image.size.width * image.size.height) * 4)
+    }
+}
+
 private struct PreviewSheet: View {
     let preview: PreviewContent
     let allowExternal: Bool
@@ -1162,16 +1349,7 @@ private struct PreviewSheet: View {
     var body: some View {
         PreviewFrame(title: preview.fileName, onClose: onClose) {
             Group {
-                if !preview.imageBase64.isEmpty,
-                   let data = Data(base64Encoded: preview.imageBase64),
-                   let image = UIImage(data: data) {
-                    ScrollView([.horizontal, .vertical]) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .padding()
-                    }
-                } else if preview.kind.name == "Video" || preview.kind.name == "Audio" {
+                if preview.kind.name == "Audio" {
                     MediaPreview(preview: preview)
                         .id(preview.streamUrl)
                 } else if preview.kind.name == "Pdf" || preview.kind.name == "Office" ||
@@ -1210,6 +1388,10 @@ private struct ReadOnlyPDF: UIViewRepresentable {
 
 private struct AuthenticatedDocumentPreview: View {
     let preview: PreviewContent
+    var placeholder: UIImage? = nil
+    var step: (Int32) -> Void = { _ in }
+    var toggle: () -> Void = {}
+    @State private var photo: UIImage?
     @State private var localURL: URL?
     @State private var temporaryDirectory: URL?
     @State private var errorMessage: String?
@@ -1219,10 +1401,8 @@ private struct AuthenticatedDocumentPreview: View {
             if let localURL {
                 if preview.kind.name == "Pdf" {
                     ReadOnlyPDF(url: localURL)
-                } else if preview.kind.name == "Image", let image = UIImage(contentsOfFile: localURL.path) {
-                    ScrollView([.horizontal, .vertical]) {
-                        Image(uiImage: image).resizable().scaledToFit()
-                    }
+                } else if preview.kind.name == "Image", let photo {
+                    ZoomPhoto(image: photo, step: step, toggle: toggle)
                 } else if preview.kind.name == "Office" {
                     QuickLookPreview(url: localURL)
                 } else {
@@ -1241,6 +1421,8 @@ private struct AuthenticatedDocumentPreview: View {
                         .multilineTextAlignment(.center)
                 }
                 .padding()
+            } else if let placeholder {
+                Image(uiImage: placeholder).resizable().scaledToFit().overlay { ProgressView().tint(.white) }
             } else {
                 VStack(spacing: 12) {
                     ProgressView()
@@ -1279,6 +1461,23 @@ private struct AuthenticatedDocumentPreview: View {
                 }
                 if preview.kind.name == "Office" && !QLPreviewController.canPreview(downloaded as NSURL) {
                     throw mobileError("此设备不支持该格式")
+                }
+                if preview.kind.name == "Image" {
+                    let frame = try await Task.detached(priority: .userInitiated) { () throws -> CGImage in
+                        let options: [CFString: Any] = [
+                            kCGImageSourceThumbnailMaxPixelSize: 4096,
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceShouldCacheImmediately: true
+                        ]
+                        guard let source = CGImageSourceCreateWithURL(downloaded as CFURL, nil),
+                              let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                            throw mobileError("此设备无法解码该图片")
+                        }
+                        return bitmap
+                    }.value
+                    try Task.checkCancellation()
+                    photo = UIImage(cgImage: frame)
                 }
                 temporaryDirectory = directory
                 localURL = downloaded
@@ -1662,6 +1861,7 @@ private func shortFingerprint(_ fingerprint: String) -> String {
 
 private struct MediaPreview: View {
     let preview: PreviewContent
+    var immersive = false
     @State private var position: Double = 0
     @State private var shouldPlay = true
     @State private var restoring = false
@@ -1676,13 +1876,13 @@ private struct MediaPreview: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            HStack {
+            if !immersive { HStack {
                 Text("原片").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Picker("倍速", selection: $speed) {
                     ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { Text("\($0, specifier: "%g")×").tag($0) }
                 }
-            }.padding(.horizontal)
+            }.padding(.horizontal) }
             ZStack {
             if let errorMessage {
                 VStack(spacing: 14) {
@@ -1849,6 +2049,15 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        guard let orientation = view.window?.windowScene?.interfaceOrientation,
+              let connection = previewLayer?.connection, connection.isVideoOrientationSupported else { return }
+        switch orientation {
+        case .landscapeLeft: connection.videoOrientation = .landscapeLeft
+        case .landscapeRight: connection.videoOrientation = .landscapeRight
+        case .portraitUpsideDown: connection.videoOrientation = .portraitUpsideDown
+        case .portrait: connection.videoOrientation = .portrait
+        default: break
+        }
     }
 
     private func startScanning() {
@@ -1882,6 +2091,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
             layer.videoGravity = .resizeAspectFill
             view.layer.addSublayer(layer)
             previewLayer = layer
+            view.setNeedsLayout()
 
             sessionQueue.async { [session] in session.startRunning() }
         } catch {
