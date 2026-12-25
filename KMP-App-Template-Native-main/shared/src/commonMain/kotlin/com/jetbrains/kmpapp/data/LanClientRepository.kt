@@ -201,10 +201,9 @@ class LanClientRepository(
         return api.listFiles(server, rootId, path, sortKey, direction)
     }
 
-    suspend fun download(server: PairedServer, item: FileItem): DownloadedFile {
+    suspend fun download(server: PairedServer, item: FileItem, directory: String? = null): DownloadedFile {
         require(!item.isFolder) { "请选择文件下载" }
-        val bytes = api.download(server, item)
-        return downloads.saveDefault(item.name, bytes)
+        return downloads.download(api, server, listOf(item), item.name, false, directory)
     }
 
     suspend fun downloadBytes(server: PairedServer, item: FileItem): ByteArray {
@@ -219,8 +218,7 @@ class LanClientRepository(
 
     suspend fun downloadZip(server: PairedServer, items: List<FileItem>): DownloadedFile {
         require(items.isNotEmpty()) { "请选择要打包下载的内容" }
-        val bytes = api.downloadZip(server, items)
-        return downloads.saveDefault(zipFileName(items), bytes)
+        return downloads.download(api, server, items, zipFileName(items), true, null)
     }
 
     suspend fun downloadZipBytes(server: PairedServer, items: List<FileItem>): ByteArray {

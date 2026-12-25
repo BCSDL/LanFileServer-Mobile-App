@@ -36,9 +36,16 @@ import platform.CoreFoundation.CFDataGetLength
 import platform.CoreFoundation.CFRelease
 import platform.Security.SecCertificateCopyData
 import platform.Security.SecTrustGetCertificateAtIndex
-import platform.posix.fclose
-import platform.posix.fopen
-import platform.posix.fwrite
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
+import kotlinx.coroutines.ensureActive
+import platform.CoreCrypto.CC_SHA256_CTX
+import platform.CoreCrypto.CC_SHA256_Init
+import platform.CoreCrypto.CC_SHA256_Update
+import platform.CoreCrypto.CC_SHA256_Final
+import platform.Foundation.NSTemporaryDirectory
+import platform.Foundation.NSUUID
 
 actual class KeyValueStore actual constructor() {
     private val defaults = NSUserDefaults.standardUserDefaults
@@ -56,9 +63,38 @@ actual class KeyValueStore actual constructor() {
     }
 }
 
+@OptIn(ExperimentalForeignApi::class, UnsafeNumber::class, ExperimentalUnsignedTypes::class)
+internal actual fun transferSha256(read: ((ByteArray, Int) -> Unit) -> Unit): String = memScoped {
+    val context = alloc<CC_SHA256_CTX>()
+    check(CC_SHA256_Init(context.ptr) == 1)
+    read { block, n ->
+        block.usePinned { check(CC_SHA256_Update(context.ptr, it.addressOf(0), n.convert()) == 1) }
+    }
+    val result = UByteArray(CC_SHA256_DIGEST_LENGTH)
+    result.usePinned { check(CC_SHA256_Final(it.addressOf(0), context.ptr) == 1) }
+    result.joinToString("") { it.toString(16).padStart(2, '0') }
+}
+
+@OptIn(ExperimentalForeignApi::class)
 actual class FileDownloadStore actual constructor() {
-    actual suspend fun saveDefault(fileName: String, bytes: ByteArray): DownloadedFile = withContext(Dispatchers.Default) {
-        val safeName = fileName.toSafeFileName()
+    internal actual suspend fun download(
+        api: LanFileServerApi, server: PairedServer, items: List<FileItem>, fileName: String, zip: Boolean, directory: String?,
+    ): DownloadedFile = withContext(Dispatchers.Default) {
+        val destination = directory ?: documentsDirectory()
+        val stage = NSTemporaryDirectory().trimEnd('/') + "/lfs-" + NSUUID().UUIDString + ".part"
+        val manager = NSFileManager.defaultManager
+        try {
+            val size = api.downloadTo(server, items, zip, stage)
+            ensureActive()
+            val target = uniquePath(destination, fileName.toSafeFileName())
+            check(manager.moveItemAtPath(stage, target, error = null)) { "无法保存下载文件，请检查可用空间" }
+            DownloadedFile(fileName = target.substringAfterLast('/'), localPath = target, size = size)
+        } finally {
+            manager.removeItemAtPath(stage, error = null)
+        }
+    }
+
+    private fun documentsDirectory(): String {
         val documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, true)
             .firstOrNull() as? String
             ?: error("无法定位 Documents 目录")
@@ -70,13 +106,7 @@ actual class FileDownloadStore actual constructor() {
             error = null,
         )
 
-        val target = uniquePath(directory, safeName)
-        writeBytes(target, bytes)
-        DownloadedFile(
-            fileName = target.substringAfterLast('/'),
-            localPath = target,
-            size = bytes.size.toLong(),
-        )
+        return directory
     }
 
     private fun uniquePath(directory: String, fileName: String): String {
@@ -170,19 +200,6 @@ private fun platform.Foundation.NSURLAuthenticationChallenge.leafCertificateSha2
         digest.joinToString("") { byte -> byte.toString(16).padStart(2, '0') }
     } finally {
         CFRelease(data)
-    }
-}
-
-private fun writeBytes(path: String, bytes: ByteArray) {
-    val handle = fopen(path, "wb") ?: error("无法写入下载文件")
-    try {
-        if (bytes.isNotEmpty()) {
-            bytes.usePinned { pinned ->
-                fwrite(pinned.addressOf(0), 1u, bytes.size.toULong(), handle)
-            }
-        }
-    } finally {
-        fclose(handle)
     }
 }
 

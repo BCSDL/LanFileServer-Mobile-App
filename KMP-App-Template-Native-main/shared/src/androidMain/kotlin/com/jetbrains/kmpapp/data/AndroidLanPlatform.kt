@@ -49,8 +49,18 @@ actual class KeyValueStore actual constructor() {
     }
 }
 
+internal actual fun transferSha256(read: ((ByteArray, Int) -> Unit) -> Unit): String {
+    val hash = MessageDigest.getInstance("SHA-256")
+    read { bytes, count -> hash.update(bytes, 0, count) }
+    return hash.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+}
+
 actual class FileDownloadStore actual constructor() {
-    actual suspend fun saveDefault(fileName: String, bytes: ByteArray): DownloadedFile = withContext(Dispatchers.IO) {
+    internal actual suspend fun download(
+        api: LanFileServerApi, server: PairedServer, items: List<FileItem>, fileName: String, zip: Boolean, directory: String?,
+    ): DownloadedFile = withContext(Dispatchers.IO) {
+        require(directory == null)
+        val bytes = if (zip) api.downloadZip(server, items) else api.download(server, items.single())
         val safeName = fileName.toSafeFileName()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             saveWithMediaStore(safeName, bytes)

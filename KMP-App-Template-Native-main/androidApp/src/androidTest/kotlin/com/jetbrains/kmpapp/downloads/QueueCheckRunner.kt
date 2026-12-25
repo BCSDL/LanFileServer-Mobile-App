@@ -18,10 +18,12 @@ import io.ktor.client.request.get
 /** 真机回归仅允许独立包；后台调度器看不到此测试使用的临时队列。 */
 class QueueCheckRunner : Instrumentation() {
     private var expectedPin: String? = null
+    private var integrity = false
     private var media: String? = null
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         expectedPin = arguments?.getString("testTlsPin")
+        integrity = arguments?.getString("integrity") == "server"
         media = arguments?.getString("media")
         start()
     }
@@ -30,6 +32,12 @@ class QueueCheckRunner : Instrumentation() {
         val report = Bundle()
         try {
             check(targetContext.packageName == "com.jetbrains.kmpapp.queuecheck")
+            if (integrity) {
+                checkIntegrity(requireNotNull(expectedPin))
+                report.putString("stream", "PASS: interrupted resume, mismatch rejected, retry and shared stream")
+                finish(Activity.RESULT_OK, report)
+                return
+            }
             if (media == "true" || media == "server") {
                 val summary = checkMedia(requireNotNull(expectedPin), media == "server")
                 report.putString("stream", summary)
@@ -83,6 +91,36 @@ class QueueCheckRunner : Instrumentation() {
         } catch (error: Throwable) {
             report.putString("stream", error.stackTraceToString())
             finish(Activity.RESULT_CANCELED, report)
+        }
+    }
+
+    private fun checkIntegrity(pin: String) {
+        val server = com.jetbrains.kmpapp.data.PairedServer("demo", "demo", "127.0.0.1", 19847,
+            baseUrl = "https://127.0.0.1:19847", certificateFingerprint = pin, token = "sample-only")
+        val expected = ByteArray(1024 * 1024 + 17) { it.toByte() }
+        val item = FileItem("test", "test + #中.bin", "/test + #中.bin", size = expected.size.toLong())
+        val engine = TransferEngine(transferClient(server), server)
+        val part = File.createTempFile("integrity-", ".part", targetContext.cacheDir)
+        var row = Transfer(UUID.randomUUID().toString(), server.serverId, listOf(item))
+        fun fetch(stop: Boolean = false) = engine.fetch(row, part, {}, { row = it }) {
+            if (stop && it >= 32768) throw InterruptedTask()
+        }
+        try {
+            check(runCatching { fetch(true) }.exceptionOrNull() is InterruptedTask)
+            val offset = part.length()
+            check(row.verifyDownload && offset in 1 until item.size)
+            check(fetch() == item.size && row.bytes == offset && part.readBytes().contentEquals(expected))
+            java.io.RandomAccessFile(part, "rw").use { it.writeByte(42) }
+            val error = runCatching { fetch() }.exceptionOrNull()
+            check((error as? com.jetbrains.kmpapp.data.LanApiException)?.statusCode == 422 && part.length() == 0L)
+            check(fetch() == item.size && part.readBytes().contentEquals(expected))
+            val api = com.jetbrains.kmpapp.data.LanFileServerApi(Json, com.jetbrains.kmpapp.data.lanTransports(Json))
+            runBlocking {
+                check(api.downloadTo(server, listOf(item), false, part.path) == item.size)
+                check(part.readBytes().contentEquals(expected))
+            }
+        } finally {
+            part.delete()
         }
     }
 

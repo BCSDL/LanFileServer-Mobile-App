@@ -218,18 +218,10 @@ struct ListView: View {
             do {
                 let directory = try makeCleanTemporaryDirectory(name: "LanFileServerExport")
                 preparedDirectory = directory
-                let downloader = PinnedDocumentDownloader(
-                    bearerToken: server.token,
-                    certificateFingerprint: server.certificateFingerprint
-                )
                 var urls: [URL] = []
                 for item in files {
-                    let remoteURL = try streamURL(server: server, item: item)
-                    urls.append(try await downloader.download(
-                        remoteURL: remoteURL,
-                        fileName: item.name,
-                        destinationDirectory: directory
-                    ))
+                    let path = try await viewModel.exportFile(server: server, item: item, directory: directory.path)
+                    urls.append(URL(fileURLWithPath: path))
                 }
                 await MainActor.run {
                     exportTempDirectory = directory
@@ -1274,19 +1266,6 @@ private func loadUploadFile(_ url: URL) throws -> UploadFile {
         size: size,
         contentType: contentType
     )
-}
-
-private func streamURL(server: PairedServer, item: FileItem) throws -> URL {
-    var components = URLComponents(string: server.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
-    components?.path = "/api/stream"
-    components?.queryItems = [
-        URLQueryItem(name: "rootId", value: item.rootId),
-        URLQueryItem(name: "path", value: item.path)
-    ]
-    guard let url = components?.url else {
-        throw mobileError("无法生成文件下载地址")
-    }
-    return url
 }
 
 private func makeCleanTemporaryDirectory(name: String) throws -> URL {

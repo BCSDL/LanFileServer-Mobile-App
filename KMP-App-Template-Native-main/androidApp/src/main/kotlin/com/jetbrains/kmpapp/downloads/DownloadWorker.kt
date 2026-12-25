@@ -104,8 +104,13 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     alerts.finished(task, "上传完成")
                     continue
                 }
-                val engine = TransferEngine(client, server, queue.down)
                 var current: Transfer = task
+                val engine = TransferEngine(client, server, queue.down) { size ->
+                    job.ensureActive()
+                    current = current.copy(bytes = size, total = size, message = "正在校验")
+                    queue.update(current)
+                    alerts.progress(current)
+                }
                 val size = engine.fetch(task, file, { queue.register(task.id, it) }, { started ->
                     current = started.copy(message = if (task.zip) "正在打包下载" else "下载中")
                     queue.update(current)
@@ -139,7 +144,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 val latest = queue.tasks.value.firstOrNull { it.id == task.id && it.stage == Stage.Running } ?: continue
                 val code = (e as? LanApiException)?.statusCode
                 val retry = (e is IOException && e !is SSLException && e !is java.io.FileNotFoundException ||
-                    code in listOf(408, 429, 500, 502, 503, 504)) &&
+                    (!task.upload && code == 422) || code in listOf(408, 429, 500, 502, 503, 504)) &&
                     latest.failures < 3
                 val reason = when {
                     code == 401 -> "配对已失效，请重新配对后重试"
@@ -151,6 +156,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     task.upload && (code == 422 || e is SourceChanged) -> "源文件已改变或校验失败，请取消后重新选择"
                     task.upload && (e is SecurityException || e is java.io.FileNotFoundException) -> "无法读取源文件，请重新选择"
                     code == 403 -> "无权下载该文件"
+                    code == 422 -> "下载校验失败，已清空损坏的暂存文件"
+                    code == 412 -> "源文件已变更，请刷新后重试"
                     code == 404 -> "找不到文件，请刷新目录"
                     e is SSLException -> "服务器证书校验失败"
                     e is IllegalArgumentException -> "配对地址或证书信息无效，请检查 HTTPS 配置"
@@ -168,6 +175,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         e is SSLException -> "certificate"
                         code == 401 || code == 403 || e is SecurityException -> "permission"
                         task.upload && (e is java.io.FileNotFoundException || e is SourceChanged || code == 422) -> "source"
+                        code == 422 -> "integrity"
+                        code == 412 -> "source"
                         code != null -> "server"
                         !task.upload && latest.message == "正在保存" -> "storage"
                         e is IOException -> "network"

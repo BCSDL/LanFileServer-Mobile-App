@@ -49,6 +49,7 @@ data class Transfer(
     val lastErrorAt: Long = 0,
     val finishedAt: Long = 0,
     val failureCategory: String? = null,
+    val verifyDownload: Boolean = false,
 ) {
     val name: String get() = if (zip) "LanFileServer-selected.zip" else items.single().name
     val active: Boolean get() = stage == Stage.Running || stage == Stage.Queued
@@ -76,7 +77,13 @@ internal fun responsePlan(
 /** 一个下载仅信任该配对保存的叶证书，公共证书继续由系统验证。 */
 internal fun transferClient(server: PairedServer): OkHttpClient =
     com.jetbrains.kmpapp.data.secureLanClient(server.baseUrl(), server.certificateFingerprint).newBuilder()
-        .connectTimeout(8, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS).build()
+        .connectTimeout(8, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            val request = chain.request()
+            if (request.url.encodedPath.endsWith("/api/download/verify")) {
+                chain.withReadTimeout(315, TimeUnit.SECONDS).proceed(request)
+            } else chain.proceed(request)
+        }.build()
 
 internal class InterruptedTask : Exception()
 
@@ -85,7 +92,37 @@ internal class TransferEngine(
     private val client: Call.Factory,
     private val server: PairedServer,
     private val bandwidth: Bandwidth? = null,
+    private val verifying: (Long) -> Unit = {},
 ) {
+    /** 校验完整暂存文件（包括之前连接写入的部分），网络故障只重试校验。 */
+    private fun verify(base: Request, file: File, tag: String, active: Call, register: (Call) -> Unit) {
+        verifying(file.length())
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val block = ByteArray(128 * 1024)
+            while (true) {
+                if (active.isCanceled()) throw InterruptedTask()
+                val count = input.read(block)
+                if (count < 0) break
+                hash.update(block, 0, count)
+            }
+        }
+        val request = base.newBuilder().url(base.url.newBuilder().addPathSegment("verify").build())
+            .header("If-Match", tag)
+            .header("X-Content-SHA256", hash.digest().joinToString("") { "%02x".format(it) })
+            .post(ByteArray(0).toRequestBody()).build()
+        val call = client.newCall(request)
+        register(call)
+        call.execute().use {
+            if (it.code == 204) return
+            if (it.code == 422 || it.code == 412) {
+                // 不让下次重试重复验证同一份坏数据。
+                FileOutputStream(file, false).close()
+            }
+            throw LanApiException(it.code, "下载校验未完成 (${it.code})")
+        }
+    }
+
     fun fetch(
         task: Transfer,
         file: File,
@@ -107,6 +144,12 @@ internal class TransferEngine(
             url.addQueryParameter("rootId", item.rootId).addQueryParameter("path", item.path)
         }
         request.url(url.build())
+        var required = task.verifyDownload
+        fun negotiate(method: String?, tag: String?) {
+            if (method == null && !required) return
+            if (method != "sha256" || tag == null) throw IOException("下载校验信息无效")
+            required = true
+        }
         var offset = file.length().takeIf { !task.zip && task.tag != null && it > 0 && it <= task.total } ?: 0L
         if (offset > 0) {
             // HEAD 只做预检；GET 仍须 If-Range，避免两次请求之间文件被替换。
@@ -115,10 +158,15 @@ internal class TransferEngine(
             probe.execute().use { response ->
                 val code = response.code
                 if (code !in listOf(200, 404, 405, 501)) throw LanApiException(code, "服务器返回 $code")
+                if (code == 200) negotiate(response.header("X-LFS-Verify"), response.header("ETag"))
                 if (code == 200 && (response.header("ETag") != task.tag ||
                         response.header("Content-Length")?.toLongOrNull() != task.total)) {
                     offset = 0
                 } else if (code == 200 && offset == task.total) {
+                    if (required) {
+                        checkpoint(task.copy(bytes = offset, verifyDownload = true))
+                        verify(request.build(), file, requireNotNull(task.tag), probe, register)
+                    }
                     return offset
                 }
             }
@@ -138,10 +186,11 @@ internal class TransferEngine(
             }
             response.use {
                 val plan = responsePlan(task, offset, it.code, it.body.contentLength(), it.header("ETag"), it.header("Content-Range"))
+                if (!task.zip) negotiate(it.header("X-LFS-Verify"), plan.tag)
                 var count = if (plan.append) offset else 0L
                 FileOutputStream(file, plan.append).use { output ->
                     // 必须先截断旧内容，再持久化新版本标识。
-                    checkpoint(task.copy(bytes = count, total = plan.total, tag = plan.tag))
+                    checkpoint(task.copy(bytes = count, total = plan.total, tag = plan.tag, verifyDownload = required))
                     val input = it.body.byteStream()
                     val chunk = ByteArray(32 * 1024)
                     while (true) {
@@ -156,6 +205,7 @@ internal class TransferEngine(
                     if (plan.total >= 0 && count != plan.total) throw IOException("文件传输中断")
                     output.fd.sync()
                 }
+                if (required) verify(request.build(), file, requireNotNull(plan.tag), call, register)
                 return count
             }
         }

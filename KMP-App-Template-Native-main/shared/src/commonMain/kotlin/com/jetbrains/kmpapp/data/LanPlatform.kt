@@ -10,8 +10,12 @@ expect class KeyValueStore() {
 }
 
 expect class FileDownloadStore() {
-    suspend fun saveDefault(fileName: String, bytes: ByteArray): DownloadedFile
+    internal suspend fun download(
+        api: LanFileServerApi, server: PairedServer, items: List<FileItem>, fileName: String, zip: Boolean, directory: String?,
+    ): DownloadedFile
 }
+
+internal expect fun transferSha256(read: ((ByteArray, Int) -> Unit) -> Unit): String
 
 expect fun defaultClientName(): String
 

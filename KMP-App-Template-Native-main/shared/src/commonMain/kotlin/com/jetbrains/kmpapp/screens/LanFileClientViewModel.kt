@@ -469,6 +469,11 @@ class LanFileClientViewModel(
         }
     }
 
+    /** iOS 批量导出也走配对下载校验，不复用预览流。 */
+    @Throws(Exception::class)
+    suspend fun exportFile(server: PairedServer, item: FileItem, directory: String): String =
+        requireNotNull(repository.download(server, item, directory).localPath)
+
     fun retryDownload(taskId: String) {
         _state.update { state ->
             state.copy(
@@ -476,10 +481,7 @@ class LanFileClientViewModel(
                     if (task.id == taskId && task.status == DownloadTaskStatus.Failed) {
                         task.copy(
                             status = DownloadTaskStatus.Queued,
-                            completedItems = 0,
                             message = "等待重试",
-                            localPath = null,
-                            contentUri = null,
                         )
                     } else {
                         task
@@ -572,11 +574,8 @@ class LanFileClientViewModel(
             updateDownloadTask(task.id) {
                 it.copy(
                     status = DownloadTaskStatus.Running,
-                    completedItems = 0,
                     attempts = it.attempts + 1,
                     message = if (task.kind == DownloadTaskKind.Zip) "正在打包 ZIP" else "正在准备下载",
-                    localPath = null,
-                    contentUri = null,
                 )
             }
 
@@ -607,6 +606,7 @@ class LanFileClientViewModel(
     private suspend fun runFileDownloadTask(server: PairedServer, task: DownloadTask) {
         var lastDownloaded: DownloadedFile? = null
         task.items.forEachIndexed { index, item ->
+            if (index < task.completedItems) return@forEachIndexed
             updateDownloadTask(task.id) {
                 it.copy(completedItems = index, message = "正在下载 ${item.name}")
             }

@@ -113,6 +113,43 @@ class TransferTest {
         assertEquals("HEAD", requests.single().method)
     }
 
+    private fun advertised(request: Request, status: Int = 200, body: String = "") =
+        response(request, status, body).newBuilder().header("X-LFS-Verify", "sha256").build()
+
+    @Test fun verifyIncludesResumedPrefixAndDoesNotForwardRange() {
+        assertEquals(6L, run {
+            assertEquals(item.path, it.url.queryParameter("path"))
+            when (it.method) {
+                "HEAD" -> advertised(it)
+                "GET" -> advertised(it, 206, "def")
+                else -> {
+                    assertEquals("/api/download/verify", it.url.encodedPath)
+                    assertEquals(null, it.header("Range"))
+                    assertEquals(task.tag, it.header("If-Match"))
+                    assertEquals("bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721", it.header("X-Content-SHA256"))
+                    response(it, 204)
+                }
+            }
+        })
+        assertEquals(listOf("HEAD", "GET", "POST"), requests.map { it.method })
+    }
+
+    @Test fun completeCacheRetriesWithoutDownloadingUnlessBytesAreInvalid() {
+        for (code in listOf(503, 403, 200, 422, 412)) {
+            part.writeText("abcdeX")
+            val error = assertThrows(LanApiException::class.java) {
+                run { if (it.method == "HEAD") advertised(it) else response(it, code) }
+            }
+            assertEquals(code, error.statusCode)
+            assertEquals(if (code == 422 || code == 412) 0L else 6L, part.length())
+        }
+    }
+
+    @Test fun interruptedVerifiedTaskCannotDowngradeToLegacyOnResume() {
+        part.writeText("abcdef")
+        assertThrows(IOException::class.java) { run(task.copy(verifyDownload = true)) { response(it, 200) } }
+    }
+
     @Test fun zipNeverAppends() {
         run(task.copy(zip = true)) {
             assertEquals("POST", it.method)
