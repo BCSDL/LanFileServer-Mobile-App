@@ -100,6 +100,8 @@ data class FileItem(
     val canRename: Boolean
         get() = path != "/" && if (isFolder) rights.renameFolder else rights.renameFile
 
+    val canDelete: Boolean get() = path != "/" && rights.delete
+
     val lockedExtension: String
         get() = if (isFolder || '.' !in name) "" else "." + name.substringAfterLast('.')
 

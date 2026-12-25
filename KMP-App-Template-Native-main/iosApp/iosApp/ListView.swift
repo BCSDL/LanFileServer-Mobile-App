@@ -791,7 +791,7 @@ private struct FileRow: View {
                 Button(role: .destructive, action: onDelete) {
                     Label("删除", systemImage: "trash")
                 }
-                    .disabled(!canMutate || !item.rights.delete)
+                    .disabled(!canMutate || !item.canDelete)
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
