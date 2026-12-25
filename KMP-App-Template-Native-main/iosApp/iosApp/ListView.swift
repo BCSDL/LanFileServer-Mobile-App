@@ -1941,23 +1941,31 @@ private struct InlineVideo: UIViewControllerRepresentable {
 
         func playerViewController(_ controller: AVPlayerViewController,
                                   willEndFullScreenPresentationWithAnimationCoordinator transition: UIViewControllerTransitionCoordinator) {
-            guard let player = controller.player, let item = player.currentItem else { return }
+            guard let player = controller.player as? PreviewVideoPlayer, let item = player.currentItem else { return }
+            let id = player.beginExit { [weak controller] in
+                controller?.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive
+            }
             let snapshot = FullscreenPlayback(status: player.timeControlStatus, rate: player.rate,
                                               defaultRate: player.defaultRate)
             let resume: @MainActor (Bool) -> Void = { [weak controller, weak player, weak item] allowBuffering in
-                guard let controller, let player, let item, controller.player === player,
+                guard let controller, let player, let item, player.isCurrentExit(id), controller.player === player,
                       controller.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive else { return }
                 snapshot.resume(player, item: item, allowBuffering: allowBuffering)
             }
-            // A button dismissal can pause at the start. A swipe can still be cancelled.
-            transition.animate(alongsideTransition: { context in
+            // Don't override a cancelled swipe. Disarm before returning control to the user.
+            let registered = transition.animate(alongsideTransition: { context in
                 if !context.isInteractive && !context.isCancelled { resume(false) }
-            }, completion: { context in
-                guard !context.isCancelled else { return }
+            }, completion: { [weak player] context in
+                guard let player, player.isCurrentExit(id) else { return }
+                if context.isCancelled { player.cancelExit(); return }
                 resume(true)
-                // Some AVKit versions pause when handing the controls back on the next run loop.
-                DispatchQueue.main.async { resume(true) }
+                DispatchQueue.main.async { [weak player] in
+                    guard let player, player.isCurrentExit(id) else { return }
+                    resume(true)
+                    player.cancelExit()
+                }
             })
+            if !registered { player.cancelExit() }
         }
 
         private var protection: UIHostingController<AnyView>?
@@ -1986,6 +1994,7 @@ private struct InlineVideo: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
         controller.delegate = nil
+        (controller.player as? PreviewVideoPlayer)?.cancelExit()
         controller.player?.pause()
         controller.player = nil
         coordinator.onRemove()
@@ -2066,6 +2075,18 @@ private struct MediaPreview: View {
         // Tear video down only when SwiftUI removes its controller, never on rotation.
         .onAppear { if player == nil && errorMessage == nil { start() } }
         .onDisappear { if closeVideo == nil { stop() } }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            (player as? PreviewVideoPlayer)?.cancelExit()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
+            (player as? PreviewVideoPlayer)?.cancelExit()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
+            if let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+               reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                (player as? PreviewVideoPlayer)?.cancelExit()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
             guard let item = note.object as? AVPlayerItem, player?.currentItem === item else { return }
             fail(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
@@ -2089,7 +2110,7 @@ private struct MediaPreview: View {
     }
 
     private func play(_ item: AVPlayerItem) {
-            let next = AVPlayer(playerItem: item)
+            let next: AVPlayer = closeVideo == nil ? AVPlayer(playerItem: item) : PreviewVideoPlayer(playerItem: item)
             next.defaultRate = speed
             player = next
             restoring = true
@@ -2166,6 +2187,7 @@ private struct MediaPreview: View {
         observation = nil
         playback?.invalidate()
         playback = nil
+        (player as? PreviewVideoPlayer)?.cancelExit()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil

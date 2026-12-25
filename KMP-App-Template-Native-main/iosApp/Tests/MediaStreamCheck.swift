@@ -39,6 +39,46 @@ struct MediaStreamCheck {
             try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
+        do {
+            let source = try makeStream("mp4")
+            let player = PreviewVideoPlayer(playerItem: AVPlayerItem(asset: source.asset))
+            defer {
+                player.cancelExit()
+                player.pause()
+                player.replaceCurrentItem(with: nil)
+                source.stop()
+            }
+            player.defaultRate = 1.5
+            player.play()
+            for _ in 0..<200 {
+                if player.timeControlStatus == .playing && player.currentTime().seconds > 0.05 { break }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard player.timeControlStatus == .playing else { throw MediaFailure("Sample failed to start") }
+            let before = player.currentTime().seconds
+            let id = player.beginExit { true }
+            player.pause()
+            precondition(player.rate == 1.5 && player.isCurrentExit(id))
+            try await Task.sleep(nanoseconds: 120_000_000)
+            precondition(player.currentTime().seconds > before)
+            player.pause()
+            precondition(player.rate == 0)
+            _ = player.beginExit { true }
+            player.pause()
+            precondition(player.rate == 0 && !player.isCurrentExit(id))
+            player.playImmediately(atRate: 1.5)
+            _ = player.beginExit { true }
+            player.rate = 0
+            precondition(player.rate == 1.5)
+            player.cancelExit()
+            player.pause()
+            precondition(player.rate == 0)
+            player.playImmediately(atRate: 1.5)
+            _ = player.beginExit { false }
+            player.pause()
+            precondition(player.rate == 0)
+            log("FULLSCREEN PLAYER CLOCK PASS")
+        }
         for ext in ["mp4", "mov", "cover", "mp3"] {
             let image = try await MediaStream.cover(
                 url: URL(string: url + ext)!, fileName: ext == "cover" ? "sample.mp3" : "sample." + ext,

@@ -46,6 +46,56 @@ struct FullscreenPlayback {
     }
 }
 
+/// AVKit may call pause() or set rate to zero while returning the same video to its inline view.
+/// Keep the audio clock running through just that handoff, never through a close or interruption.
+final class PreviewVideoPlayer: AVPlayer, @unchecked Sendable {
+    @MainActor private var exit: (() -> Bool)?
+    @MainActor private var generation = 0
+
+    @MainActor
+    func beginExit(active: @escaping @MainActor () -> Bool) -> Int {
+        cancelExit()
+        guard let item = currentItem, timeControlStatus == .playing, rate > 0 else { return generation }
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        exit = { [weak self, weak item] in
+            guard let self, let item, self.currentItem === item, active(),
+                  ProcessInfo.processInfo.systemUptime < deadline,
+                  self.timeControlStatus == .playing, item.status == .readyToPlay else { return false }
+            let duration = item.duration.seconds
+            return !duration.isFinite || self.currentTime().seconds < duration
+        }
+        return generation
+    }
+
+    @MainActor func isCurrentExit(_ id: Int) -> Bool { generation == id }
+
+    @MainActor
+    func cancelExit() {
+        exit = nil
+        generation &+= 1
+    }
+
+    private nonisolated func isHandoffPause() -> Bool {
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated {
+            guard let check = self.exit else { return false }
+            self.exit = nil
+            return check()
+        }
+    }
+
+    nonisolated override func pause() {
+        if !isHandoffPause() { super.pause() }
+    }
+
+    nonisolated override var rate: Float {
+        get { super.rate }
+        set {
+            if newValue != 0 || !isHandoffPause() { super.rate = newValue }
+        }
+    }
+}
+
 /// 配对时有指纹就必须匹配；正式证书使用系统信任链。文件读取不跟随重定向。
 final class PairedFileSession: NSObject, URLSessionTaskDelegate {
     private let fingerprint: String
