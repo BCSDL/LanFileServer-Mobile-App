@@ -14,6 +14,10 @@ data class LanClientUiState(
     val servers: List<PairedServer> = emptyList(),
     val selectedServerId: String? = null,
     val files: List<FileItem> = emptyList(),
+    val pageSize: Int = 0,
+    val filePage: Int = 1,
+    val pageCount: Int = 1,
+    val totalFiles: Int = 0,
     val breadcrumbs: List<Breadcrumb> = listOf(Breadcrumb("共享目录", null, "/")),
     val pendingBaseUrl: String? = null,
     val pendingRequestId: String? = null,
@@ -39,6 +43,29 @@ data class LanClientUiState(
 
     val canBrowse: Boolean
         get() = selectedServer != null
+
+    val canGoBack: Boolean get() = canBrowse && breadcrumbs.size > 1
+    val hasPreviousPage: Boolean get() = pageSize > 0 && filePage > 1
+    val hasNextPage: Boolean get() = pageSize > 0 && filePage < pageCount
+
+    /** 目录切换或翻页后，旧的勾选和预览不得应用于新一页。 */
+    fun enteringFolder(trail: List<Breadcrumb>, page: Int = 1): LanClientUiState = copy(
+        breadcrumbs = trail,
+        filePage = if (pageSize > 0) page else 1,
+        pageCount = 1,
+        totalFiles = 0,
+        files = emptyList(),
+        selectedFileKeys = emptySet(),
+        previewableFileKeys = emptySet(),
+        preview = null,
+        message = "",
+        error = null,
+    )
+
+    fun parentFolder(index: Int): LanClientUiState {
+        if (index !in 0 until breadcrumbs.lastIndex) return this
+        return enteringFolder(breadcrumbs.take(index + 1), breadcrumbs[index + 1].parentPage)
+    }
 
     val canWrite: Boolean
         get() = selectedServer?.permission?.lowercase() in setOf("readwrite", "admin")

@@ -182,6 +182,17 @@ data class Breadcrumb(
     val path: String,
     val permission: String = "",
     val rights: FileRights = FileRights(),
+    val parentPage: Int = 1,
+)
+
+/** 服务端先排序再分页。关闭分页时用同一结构封装原有的完整列表。 */
+@Serializable
+data class FilePage(
+    val items: List<FileItem>,
+    val total: Int,
+    val page: Int = 1,
+    val pageSize: Int = 0,
+    val totalPages: Int = 1,
 )
 
 enum class PreviewKind {

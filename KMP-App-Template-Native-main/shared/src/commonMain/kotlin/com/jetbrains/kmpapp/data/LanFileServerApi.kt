@@ -73,22 +73,41 @@ class LanFileServerApi(
         }.checkedBody()
     }
 
-    suspend fun listFiles(
+    suspend fun listPage(
         server: PairedServer,
         rootId: String?,
         path: String,
         sortKey: FileSortKey,
         direction: SortDirection,
-    ): List<FileItem> {
-        return paired(server).get("${server.baseUrl()}/api/files") {
-            header(HttpHeaders.Authorization, "Bearer ${server.token}")
-            if (!rootId.isNullOrBlank()) {
-                parameter("rootId", rootId)
+        page: Int,
+        pageSize: Int,
+    ): FilePage {
+        require(pageSize in listOf(0, 20, 50, 100) && page > 0)
+        suspend fun fetch(number: Int): FilePage {
+            val response = paired(server).get("${server.baseUrl()}/api/files") {
+                header(HttpHeaders.Authorization, "Bearer ${server.token}")
+                if (!rootId.isNullOrBlank()) parameter("rootId", rootId)
+                parameter("path", path)
+                parameter("sort", sortKey.apiValue)
+                parameter("direction", direction.apiValue)
+                if (pageSize > 0) {
+                    parameter("paged", true)
+                    parameter("page", number)
+                    parameter("pageSize", pageSize)
+                }
             }
-            parameter("path", path)
-            parameter("sort", sortKey.apiValue)
-            parameter("direction", direction.apiValue)
-        }.checkedBody()
+            if (pageSize == 0) {
+                val files = response.checkedBody<List<FileItem>>()
+                return FilePage(files, files.size)
+            }
+            val result = response.checkedBody<FilePage>()
+            require(result.page == number && result.pageSize == pageSize &&
+                result.totalPages > 0 && result.total >= 0 && result.items.size <= pageSize) { "分页响应无效" }
+            return result
+        }
+        val result = fetch(page)
+        // 末页文件被删除后回退一次，避免在持续删改的目录里无限重试。
+        return if (result.page > result.totalPages) fetch(result.totalPages) else result
     }
 
     private fun HttpRequestBuilder.transfer(server: PairedServer, item: FileItem? = null) {

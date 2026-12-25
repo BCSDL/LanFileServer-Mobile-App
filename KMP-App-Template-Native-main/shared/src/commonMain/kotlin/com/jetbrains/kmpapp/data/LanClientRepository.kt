@@ -223,8 +223,11 @@ class LanClientRepository(
         sortKey: FileSortKey,
         direction: SortDirection,
     ): List<FileItem> {
-        return api.listFiles(server, rootId, path, sortKey, direction)
+        return api.listPage(server, rootId, path, sortKey, direction, 1, 0).items
     }
+
+    suspend fun listPage(server: PairedServer, rootId: String?, path: String, state: LanClientUiState, page: Int) =
+        api.listPage(server, rootId, path, state.sortKey, state.sortDirection, page, state.pageSize)
 
     suspend fun download(server: PairedServer, item: FileItem, directory: String? = null): DownloadedFile {
         require(!item.isFolder) { "请选择文件下载" }

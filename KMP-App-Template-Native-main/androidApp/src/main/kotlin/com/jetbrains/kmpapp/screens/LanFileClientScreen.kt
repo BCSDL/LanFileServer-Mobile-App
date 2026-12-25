@@ -7,6 +7,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import com.jetbrains.kmpapp.LanFileServerApp
 import com.jetbrains.kmpapp.MainActivity
 import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.BackHandler
 import com.jetbrains.kmpapp.downloads.DownloadQueue
 import com.jetbrains.kmpapp.downloads.QueueAction
 import com.jetbrains.kmpapp.downloads.QueueDirection
@@ -66,6 +67,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -316,6 +318,12 @@ fun LanFileClientScreen() {
             viewModel.reportError("需要相机权限才能扫描配对二维码")
         }
     }
+    // 手势与三键导航统一交给系统分发；弹窗优先，最外层交回 Activity。
+    BackHandler(
+        enabled = state.canGoBack && state.preview == null && !showScanner && !showDownloads &&
+            pickupLink == null && pendingDeleteItems.isEmpty() && pendingRenameItem == null,
+        onBack = viewModel::goBack,
+    )
     LanFileTheme(state.themeMode) {
         pickupLink?.let { link ->
             AlertDialog(onDismissRequest = { pickupLink = null }, title = { Text("打开临时取件页？") },
@@ -617,6 +625,11 @@ fun LanFileClientScreen() {
                                 .widthIn(max = contentMaxWidth),
                         )
                     }
+                    if (state.canBrowse) {
+                        item(key = "page-top") {
+                            FilePager(state, viewModel::updatePageSize, viewModel::goToPage)
+                        }
+                    }
                     items(state.files, key = { "file:${state.selectedServerId}:${it.fileKey()}" }) { item ->
                         val key = item.fileKey()
                         var thumb by remember(cache, item) { mutableStateOf<PreviewContent?>(null) }
@@ -668,10 +681,32 @@ fun LanFileClientScreen() {
                             )
                         }
                     }
+                    if (state.pageSize > 0 && state.pageCount > 1) {
+                        item(key = "page-bottom") {
+                            FilePager(state, viewModel::updatePageSize, viewModel::goToPage)
+                        }
+                    }
                 }
 
                 val spacing = Arrangement.spacedBy(12.dp)
-                if (maxWidth >= 900.dp && maxWidth > maxHeight) {
+                val split = maxWidth >= 900.dp && maxWidth > maxHeight
+                val location = state.breadcrumbs.map { it.rootId to it.path }
+                val page = state.pageSize to state.filePage
+                var lastLocation by remember { mutableStateOf(location) }
+                var lastPage by remember { mutableStateOf(page) }
+                LaunchedEffect(location, page, state.isLoading) {
+                    if (!state.isLoading && (lastLocation != location || lastPage != page)) {
+                        // 等新页布局完成，避免用上一页的行数计算末页的滚动位置。
+                        androidx.compose.runtime.withFrameNanos { }
+                        val footer = if (state.pageCount > 1) 1 else 0
+                        val pager = listState.layoutInfo.totalItemsCount - state.files.size - footer - 1
+                        val target = if (lastLocation != location) pager - 1 else pager
+                        listState.scrollToItem(target.coerceAtLeast(0))
+                        lastLocation = location
+                        lastPage = page
+                    }
+                }
+                if (split) {
                     val sidebar = (maxWidth * 0.35f).coerceIn(336.dp, 408.dp)
                     Row(Modifier.fillMaxSize()) {
                         LazyColumn(
@@ -1291,7 +1326,7 @@ private fun BrowserPanel(
                                 enabled = state.files.isNotEmpty(),
                                 onClick = onSelectAll,
                             ) {
-                                Text("全选")
+                                Text(if (state.pageSize > 0) "全选本页" else "全选")
                             }
                             if (selectedItemCount > 0) {
                                 OutlinedButton(
@@ -1552,6 +1587,30 @@ private fun <T> ChoiceMenu(title: String, options: List<T>, label: (T) -> String
                 select(option)
                 expanded = false
             }) }
+        }
+    }
+}
+
+@Composable
+private fun FilePager(state: LanClientUiState, onSize: (Int) -> Unit, onPage: (Int) -> Unit) {
+    val label: (Int) -> String = { if (it == 0) "不分页" else "每页 $it 项" }
+    FlowRow(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        ChoiceMenu(label(state.pageSize), listOf(0, 20, 50, 100), label, onSize)
+        if (state.pageCount > 1) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(enabled = !state.isLoading && state.hasPreviousPage,
+                    onClick = { onPage(state.filePage - 1) }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "上一页")
+                }
+                Text("${state.filePage} / ${state.pageCount}", style = MaterialTheme.typography.bodyMedium)
+                IconButton(enabled = !state.isLoading && state.hasNextPage,
+                    onClick = { onPage(state.filePage + 1) }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowForward, "下一页")
+                }
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ import com.jetbrains.kmpapp.data.DownloadTaskStatus
 import com.jetbrains.kmpapp.data.DownloadedFile
 import com.jetbrains.kmpapp.data.FileSortKey
 import com.jetbrains.kmpapp.data.FileItem
+import com.jetbrains.kmpapp.data.FilePage
 import com.jetbrains.kmpapp.data.LanApiException
 import com.jetbrains.kmpapp.data.LanClientRepository
 import com.jetbrains.kmpapp.data.LanClientUiState
@@ -55,7 +56,11 @@ class LanFileClientViewModel(
     private val savedUpdates = runCatching {
         Json.decodeFromString<UpdateSettings>(preferences.getString("lan.updates") ?: "{}")
     }.getOrDefault(UpdateSettings()).let { if (it.enabled) it else it.copy(latest = "", page = "") }
-    private val _state = MutableStateFlow(viewModelScope, repository.initialState().copy(updates = savedUpdates))
+    private val pageSizes = setOf(0, 20, 50, 100)
+    private val _state = MutableStateFlow(viewModelScope, repository.initialState().copy(
+        updates = savedUpdates,
+        pageSize = preferences.getString("lan.pageSize")?.toIntOrNull()?.takeIf { it in pageSizes } ?: 0,
+    ))
     private val thumbnailSlots = Semaphore(3)
     private val largeImageSlot = Semaphore(1)
     private var updateJob: Job? = null
@@ -68,8 +73,8 @@ class LanFileClientViewModel(
     val state: StateFlow<LanClientUiState> = _state
 
     init {
-        if (_state.value.selectedServer != null) {
-            loadCurrentFolder()
+        _state.value.selectedServer?.let {
+            loadFiles(it, null, "/", autoOpen = true)
             restartServerEvents()
         }
         startAutoRefresh()
@@ -149,6 +154,7 @@ class LanFileClientViewModel(
             it.copy(
                 sortKey = sortKey,
                 sortDirection = nextDirection,
+                filePage = 1,
                 selectedFileKeys = emptySet(),
                 message = "",
                 error = null,
@@ -172,6 +178,7 @@ class LanFileClientViewModel(
         _state.update {
             it.copy(
                 sortDirection = nextDirection,
+                filePage = 1,
                 selectedFileKeys = emptySet(),
                 message = "",
                 error = null,
@@ -253,6 +260,7 @@ class LanFileClientViewModel(
             it.copy(
                 selectedServerId = serverId,
                 files = emptyList(),
+                filePage = 1, pageCount = 1, totalFiles = 0,
                 breadcrumbs = rootBreadcrumbs(),
                 selectedFileKeys = emptySet(),
                 preview = null,
@@ -261,7 +269,7 @@ class LanFileClientViewModel(
             )
         }
         restartServerEvents()
-        loadFiles(server, null, "/")
+        loadFiles(server, null, "/", autoOpen = true)
     }
 
     fun removeServer(serverId: String) = launchAction {
@@ -272,6 +280,7 @@ class LanFileClientViewModel(
                 servers = servers,
                 selectedServerId = selected?.serverId,
                 files = emptyList(),
+                filePage = 1, pageCount = 1, totalFiles = 0,
                 breadcrumbs = rootBreadcrumbs(),
                 selectedFileKeys = emptySet(),
                 previewableFileKeys = emptySet(),
@@ -282,7 +291,7 @@ class LanFileClientViewModel(
         }
         if (selected != null) {
             restartServerEvents()
-            loadFilesNow(selected, null, "/", showEmptyMessage = true)
+            loadFilesNow(selected, null, "/", showEmptyMessage = true, autoOpen = true)
         } else {
             serverEventsJob?.cancel()
             serverEventsJob = null
@@ -296,46 +305,53 @@ class LanFileClientViewModel(
         loadFiles(server, current.rootId, current.path)
     }
 
+    fun updatePageSize(size: Int) {
+        if (size !in pageSizes || size == _state.value.pageSize) return
+        preferences.putString("lan.pageSize", size.toString())
+        _state.update { state ->
+            val trail = state.breadcrumbs.map { it.copy(parentPage = 1) }
+            state.copy(pageSize = size).enteringFolder(trail)
+        }
+        loadCurrentFolder()
+    }
+
+    fun goToPage(page: Int) {
+        val snapshot = _state.value
+        val server = snapshot.selectedServer ?: return
+        if (snapshot.isLoading || snapshot.pageSize == 0 || page !in 1..snapshot.pageCount ||
+            page == snapshot.filePage) return
+        val dir = snapshot.breadcrumbs.last()
+        launchAction {
+            // 请求失败时保留原页；只在成功后切换页码并清空选择。
+            loadFilesNow(server, dir.rootId, dir.path, true, snapshot = snapshot, requestedPage = page)
+        }
+    }
+
     fun openFolder(item: FileItem) {
         if (!item.isFolder) return
         val server = _state.value.selectedServer ?: return
         _state.update {
-            it.copy(
-                breadcrumbs = it.breadcrumbs + Breadcrumb(
-                    label = item.name,
-                    rootId = item.rootId,
-                    path = item.path,
-                    permission = item.permission.ifBlank { it.breadcrumbs.lastOrNull()?.permission.orEmpty() },
-                    rights = item.rights,
-                ),
-                files = emptyList(),
-                preview = null,
-                selectedFileKeys = emptySet(),
-                message = "",
-                error = null,
-            )
+            it.enteringFolder(it.breadcrumbs + Breadcrumb(
+                label = item.name,
+                rootId = item.rootId,
+                path = item.path,
+                permission = item.permission.ifBlank { it.breadcrumbs.lastOrNull()?.permission.orEmpty() },
+                rights = item.rights,
+                parentPage = it.filePage,
+            ))
         }
         loadFiles(server, item.rootId, item.path)
     }
 
-    fun goBack() {
-        val snapshot = _state.value
-        if (snapshot.breadcrumbs.size <= 1) return
-        val server = snapshot.selectedServer ?: return
-        val nextBreadcrumbs = snapshot.breadcrumbs.dropLast(1)
-        val target = nextBreadcrumbs.last()
-        _state.update { it.copy(breadcrumbs = nextBreadcrumbs, files = emptyList(), preview = null, selectedFileKeys = emptySet(), message = "", error = null) }
-        loadFiles(server, target.rootId, target.path)
-    }
+    fun goBack() = goToBreadcrumb(_state.value.breadcrumbs.lastIndex - 1)
 
     fun goToBreadcrumb(index: Int) {
         val snapshot = _state.value
         if (index !in snapshot.breadcrumbs.indices) return
         if (index == snapshot.breadcrumbs.lastIndex) return loadCurrentFolder()
         val server = snapshot.selectedServer ?: return
-        val nextBreadcrumbs = snapshot.breadcrumbs.take(index + 1)
-        val target = nextBreadcrumbs.last()
-        _state.update { it.copy(breadcrumbs = nextBreadcrumbs, files = emptyList(), preview = null, selectedFileKeys = emptySet(), message = "", error = null) }
+        val target = snapshot.breadcrumbs[index]
+        _state.update { it.parentFolder(index) }
         loadFiles(server, target.rootId, target.path)
     }
 
@@ -766,8 +782,11 @@ class LanFileClientViewModel(
         }
     }
 
-    private fun loadFiles(server: PairedServer, rootId: String?, path: String) = launchAction {
-        loadFilesNow(server, rootId, path, showEmptyMessage = true)
+    private fun loadFiles(server: PairedServer, rootId: String?, path: String, autoOpen: Boolean = false) {
+        val snapshot = _state.value
+        launchAction {
+            loadFilesNow(server, rootId, path, showEmptyMessage = true, autoOpen = autoOpen, snapshot = snapshot)
+        }
     }
 
     private suspend fun refreshPairingStatusNow(showMessages: Boolean) {
@@ -813,6 +832,7 @@ class LanFileClientViewModel(
                     scannedTicket = null,
                     selectedFileKeys = emptySet(),
                     files = emptyList(),
+                    filePage = 1, pageCount = 1, totalFiles = 0,
                     preview = null,
                     previewableFileKeys = emptySet(),
                     message = "配对成功",
@@ -826,7 +846,7 @@ class LanFileClientViewModel(
             }
             pairEventsJob = null
             restartServerEvents()
-            loadFilesNow(selected, null, "/", showEmptyMessage = true)
+            loadFilesNow(selected, null, "/", showEmptyMessage = true, autoOpen = true)
             return
         }
 
@@ -863,22 +883,19 @@ class LanFileClientViewModel(
         rootId: String?,
         path: String,
         showEmptyMessage: Boolean,
+        autoOpen: Boolean = false,
+        snapshot: LanClientUiState = _state.value,
+        requestedPage: Int = snapshot.filePage,
     ) {
-        val snapshot = _state.value
-        val files = repository.listFiles(server, rootId, path, snapshot.sortKey, snapshot.sortDirection)
-        val singleRoot = files.singleOrNull()
-        if (rootId == null && path == "/" && singleRoot?.isSharedRootShortcut() == true) {
-            val rootFiles = repository.listFiles(
-                server = server,
-                rootId = singleRoot.rootId,
-                path = singleRoot.path,
-                sortKey = snapshot.sortKey,
-                direction = snapshot.sortDirection,
-            )
+        val result = repository.listPage(server, rootId, path, snapshot, requestedPage)
+        val singleRoot = result.items.singleOrNull()
+        // 仅首次连接可直达唯一共享目录，显式返回和轮询必须停留在根列表。
+        if (autoOpen && rootId == null && result.total == 1 && singleRoot?.isSharedRootShortcut() == true) {
+            val rootFiles = repository.listPage(server, singleRoot.rootId, singleRoot.path, snapshot, 1)
             applyFileList(
                 server = server,
                 snapshot = snapshot,
-                files = rootFiles,
+                result = rootFiles,
                 breadcrumbs = rootBreadcrumbs() + Breadcrumb(
                     singleRoot.name,
                     singleRoot.rootId,
@@ -894,7 +911,7 @@ class LanFileClientViewModel(
         applyFileList(
             server = server,
             snapshot = snapshot,
-            files = files,
+            result = result,
             breadcrumbs = if (rootId == null && path == "/") rootBreadcrumbs() else null,
             showEmptyMessage = showEmptyMessage,
         )
@@ -903,23 +920,28 @@ class LanFileClientViewModel(
     private fun applyFileList(
         server: PairedServer,
         snapshot: LanClientUiState,
-        files: List<FileItem>,
+        result: FilePage,
         breadcrumbs: List<Breadcrumb>?,
         showEmptyMessage: Boolean,
     ) {
+        val files = result.items
         val fileKeys = files.map { it.fileKey() }.toSet()
         val previewableKeys = files.filter { repository.canPreview(it) }.map { it.fileKey() }.toSet()
         _state.update { current ->
             if (current.selectedServer != server || current.breadcrumbs != snapshot.breadcrumbs ||
+                current.filePage != snapshot.filePage || current.pageSize != snapshot.pageSize ||
                 current.sortKey != snapshot.sortKey || current.sortDirection != snapshot.sortDirection) return@update current
             current.copy(
                 files = files,
+                filePage = result.page,
+                pageCount = result.totalPages,
+                totalFiles = result.total,
                 breadcrumbs = breadcrumbs ?: current.breadcrumbs.map { crumb ->
                     val entry = files.firstOrNull()
                     if (entry == null || crumb.rootId != entry.rootId) crumb
                     else crumb.copy(permission = entry.permission.ifBlank { crumb.permission }, rights = entry.rights)
                 },
-                selectedFileKeys = current.selectedFileKeys.intersect(fileKeys),
+                selectedFileKeys = if (current.filePage == result.page) current.selectedFileKeys.intersect(fileKeys) else emptySet(),
                 previewableFileKeys = previewableKeys,
                 preview = current.preview?.takeIf { preview ->
                     files.any { it.rootId == preview.rootId && it.path == preview.path && it in current.files }
@@ -1027,6 +1049,7 @@ class LanFileClientViewModel(
                 it.copy(
                     breadcrumbs = rootBreadcrumbs(),
                     files = emptyList(),
+                    filePage = 1, pageCount = 1, totalFiles = 0,
                     selectedFileKeys = emptySet(),
                     previewableFileKeys = emptySet(),
                     preview = null,
@@ -1100,7 +1123,7 @@ class LanFileClientViewModel(
             if (e.isAuthorizationFailure) {
                 handleAuthorizationFailure("服务器授权已失效，请重新配对")
             } else if (e.isPermissionDenied) {
-                loadFilesNow(server, rootId = null, path = "/", showEmptyMessage = false)
+                loadFilesNow(server, rootId = null, path = "/", showEmptyMessage = false, requestedPage = 1)
                 _state.update {
                     it.copy(
                         message = "服务器已更新目录授权，已返回可访问目录",
@@ -1212,6 +1235,7 @@ class LanFileClientViewModel(
                 servers = servers,
                 selectedServerId = servers.firstOrNull()?.serverId,
                 files = emptyList(),
+                filePage = 1, pageCount = 1, totalFiles = 0,
                 breadcrumbs = rootBreadcrumbs(),
                 preview = null,
                 previewableFileKeys = emptySet(),

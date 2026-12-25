@@ -120,12 +120,13 @@ struct ListView: View {
     @State private var exportTempDirectory: URL?
     @State private var isPreparingExport = false
     @StateObject private var covers = RowCovers()
+    @State private var returnToTop = 0
 
     var body: some View {
         let state = viewModel.state
 
         NavigationStack {
-            FileWorkspace {
+            FileWorkspace(state: state, returnToTop: returnToTop) {
                 VStack(alignment: .leading, spacing: 14) {
                     StatusPanel(state: state, onClear: viewModel.clearMessage, onRemoved: didRemoveCopy)
                     ThemePanel(
@@ -160,7 +161,8 @@ struct ListView: View {
                     BrowserPanel(
                         state: state,
                         loadThumbnail: { item in try? await viewModel.rowThumbnail(item: item) },
-                        onBack: viewModel.goBack,
+                        onPage: { viewModel.goToPage(page: $0) },
+                        onPageSize: { viewModel.updatePageSize(size: $0) },
                         onOpenFolder: { viewModel.openFolder(item: $0) },
                         onPreview: { viewModel.previewFile(item: $0) },
                         onDownload: { item in startDownload { viewModel.downloadFile(item: item) } },
@@ -304,7 +306,17 @@ struct ListView: View {
                 .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                if state.canGoBack {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button(action: viewModel.goBack) { Image(systemName: "chevron.backward") }
+                            .accessibilityLabel("返回上一级")
+                    }
+                }
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    if state.canBrowse {
+                        Button { returnToTop &+= 1 } label: { Image(systemName: "arrow.up.to.line") }
+                            .accessibilityLabel("回到文件列表顶部")
+                    }
                     Button {
                         viewModel.loadCurrentFolder()
                         covers.retryMissing()
@@ -409,26 +421,39 @@ struct ListView: View {
 
 /// 按当前窗口而非设备型号判断；分屏窄窗口沿用单列。
 private struct FileWorkspace<Settings: View, Files: View>: View {
+    let state: LanClientUiState
+    let returnToTop: Int
     @ViewBuilder let settings: () -> Settings
     @ViewBuilder let files: () -> Files
 
     var body: some View {
-        GeometryReader { bounds in
-            if bounds.size.width >= 900 && bounds.size.width > bounds.size.height {
-                HStack(alignment: .top, spacing: 0) {
-                    ScrollView { settings() }
-                        .frame(width: min(420, max(350, bounds.size.width * 0.36)))
-                    Divider()
-                    ScrollView { files() }
-                        .frame(maxWidth: .infinity)
-                }
-            } else {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        settings()
-                        files()
+        ScrollViewReader { reader in
+            GeometryReader { bounds in
+                if bounds.size.width >= 900 && bounds.size.width > bounds.size.height {
+                    HStack(alignment: .top, spacing: 0) {
+                        ScrollView { settings() }
+                            .frame(width: min(420, max(350, bounds.size.width * 0.36)))
+                        Divider()
+                        ScrollView { files().id("file-browser") }
+                            .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            settings()
+                            files().id("file-browser")
+                        }
                     }
                 }
+            }
+            .onChange(of: returnToTop) { _ in
+                withAnimation { reader.scrollTo("file-browser", anchor: .top) }
+            }
+            .onChange(of: state.breadcrumbs.map { $0.path }) { _ in
+                reader.scrollTo("file-browser", anchor: .top)
+            }
+            .onChange(of: [state.filePage, state.pageSize]) { _ in
+                reader.scrollTo("file-page", anchor: .top)
             }
         }
     }
@@ -751,7 +776,8 @@ private struct SecurityNotice: View {
 private struct BrowserPanel: View {
     let state: LanClientUiState
     let loadThumbnail: (FileItem) async -> PreviewContent?
-    let onBack: () -> Void
+    let onPage: (Int32) -> Void
+    let onPageSize: (Int32) -> Void
     let onOpenFolder: (FileItem) -> Void
     let onPreview: (FileItem) -> Void
     let onDownload: (FileItem) -> Void
@@ -776,12 +802,6 @@ private struct BrowserPanel: View {
     var body: some View {
         SectionCard(title: "文件") {
             HStack {
-                Button(action: onBack) {
-                    Image(systemName: "chevron.left")
-                }
-                .buttonStyle(.bordered)
-                .disabled(state.breadcrumbs.count <= 1 || state.isLoading)
-
                 Text(state.breadcrumbs.map(\.label).joined(separator: " / "))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -824,7 +844,7 @@ private struct BrowserPanel: View {
             }
 
             if state.selectedServerId != nil && state.selectedItems.isEmpty {
-                Button("全选", action: onSelectAll)
+                Button(state.pageSize > 0 ? "全选本页" : "全选", action: onSelectAll)
                     .buttonStyle(.bordered)
                     .disabled(state.files.isEmpty)
             } else if state.selectedServerId != nil {
@@ -852,6 +872,10 @@ private struct BrowserPanel: View {
                 }
             }
 
+            if state.canBrowse {
+                FilePager(state: state, onPage: onPage, onPageSize: onPageSize)
+                    .id("file-page")
+            }
             LazyVStack(spacing: 0) {
                 ForEach(state.files, id: \.self) { item in
                     FileRow(
@@ -872,7 +896,55 @@ private struct BrowserPanel: View {
                     Divider()
                 }
             }
+            if state.pageSize > 0 && state.pageCount > 1 {
+                FilePager(state: state, onPage: onPage, onPageSize: onPageSize)
+            }
         }
+    }
+}
+
+private struct FilePager: View {
+    let state: LanClientUiState
+    let onPage: (Int32) -> Void
+    let onPageSize: (Int32) -> Void
+    private let sizes: [Int32] = [0, 20, 50, 100]
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack { options; Spacer(); arrows }
+            VStack(alignment: .leading, spacing: 4) { options; arrows }
+        }
+        .font(.subheadline)
+        .disabled(state.isLoading)
+    }
+
+    private var options: some View {
+        Menu {
+            Picker("分页", selection: Binding(get: { state.pageSize }, set: onPageSize)) {
+                ForEach(sizes, id: \.self) { size in
+                    Text(size == 0 ? "不分页" : "每页 \(size) 项").tag(size)
+                }
+            }
+        } label: {
+            Label(state.pageSize == 0 ? "不分页" : "每页 \(state.pageSize) 项", systemImage: "list.bullet")
+        }
+        .fixedSize()
+    }
+
+    private var arrows: some View {
+        HStack(spacing: 4) {
+            if state.pageCount > 1 {
+                Button { onPage(state.filePage - 1) } label: {
+                    Image(systemName: "chevron.left").frame(width: 40, height: 44)
+                }.disabled(!state.hasPreviousPage).accessibilityLabel("上一页")
+                Text("\(state.filePage) / \(state.pageCount)").monospacedDigit()
+                Button { onPage(state.filePage + 1) } label: {
+                    Image(systemName: "chevron.right").frame(width: 40, height: 44)
+                }.disabled(!state.hasNextPage).accessibilityLabel("下一页")
+            } else {
+                Text("共 \(state.totalFiles) 项").foregroundStyle(.secondary)
+            }
+        }.fixedSize()
     }
 }
 
@@ -927,7 +999,7 @@ private struct SelectionPanel: View {
                 .foregroundStyle(.secondary)
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], alignment: .leading, spacing: 8) {
-                Button("全选", action: onSelectAll)
+                Button(state.pageSize > 0 ? "全选本页" : "全选", action: onSelectAll)
                     .buttonStyle(.bordered)
                     .disabled(state.files.isEmpty)
                 Button("取消选择", action: onClearSelection)

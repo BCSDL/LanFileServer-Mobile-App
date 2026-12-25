@@ -258,10 +258,16 @@ function locationQuery(item: FileItem): string {
 }
 
 export async function listFiles(server: Server, dir: FileItem | undefined, page: number,
-  sort: string, descending: boolean): Promise<FilePage> {
-  const path = '/api/files?paged=true&pageSize=50&page=' + page.toString() + '&sort=' + sort +
+  sort: string, descending: boolean, pageSize: number): Promise<FilePage> {
+  const paging = pageSize > 0 ? 'paged=true&pageSize=' + pageSize.toString() + '&page=' + page.toString() + '&' : '';
+  const path = '/api/files?' + paging + 'sort=' + sort +
     '&direction=' + (descending ? 'desc' : 'asc') + (dir ? '&' + locationQuery(dir) : '');
-  return JSON.parse(await request(server.base, server.pin, path, server.token)) as FilePage;
+  const body = await request(server.base, server.pin, path, server.token);
+  if (pageSize > 0) {
+    return JSON.parse(body) as FilePage;
+  }
+  const items = JSON.parse(body) as FileItem[];
+  return { items: items, page: 1, total: items.length, totalPages: 1 };
 }
 
 export async function previewText(server: Server, item: FileItem): Promise<Preview> {

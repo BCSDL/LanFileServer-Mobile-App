@@ -1,6 +1,6 @@
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { common } from '@kit.AbilityKit';
-import { UpdateOptions, updateOptions, saveOptions, Server, restoreServer, rememberServer, forgetServer } from '../data/Store';
+import { UpdateOptions, updateOptions, saveOptions, Server, restoreServer, rememberServer, forgetServer, readPageSize, savePageSize } from '../data/Store';
 import { image } from '@kit.ImageKit';
 import { window } from '@kit.ArkUI';
 import { VERSION, Release, updateOrigin, checkRelease, Ticket, FileItem, ClientError, scanTicket, submit, poll, listFiles, previewText, previewImage, saveFile } from '../data/Client';
@@ -11,6 +11,8 @@ interface Folder {
 }
 
 const SORT_KEYS: string[] = ['name', 'modified', 'size', 'type'];
+const PAGE_SIZES: number[] = [0, 20, 50, 100];
+const PAGE_LABELS: string[] = ['不分页', '20 项/页', '50 项/页', '100 项/页'];
 const SORT_LABELS: string[] = ['名称', '时间', '大小', '类型'];
 
 function detail(file: FileItem): string {
@@ -42,6 +44,7 @@ struct Index {
   @State private text: string = '';
   @State private picture: image.PixelMap | undefined = undefined;
   @State private page: number = 1;
+  @State private pageSize: number = 50;
   @State private pages: number = 1;
   @State private total: number = 0;
   @State private sort: number = 0;
@@ -127,6 +130,14 @@ struct Index {
   aboutToAppear(): void {
     this.loadOptions();
     this.run(async () => {
+      try {
+        const size = await readPageSize();
+        if (PAGE_SIZES.includes(size)) {
+          this.pageSize = size;
+        }
+      } catch {
+        this.pageSize = 50;
+      }
       this.server = await restoreServer();
       if (this.server) {
         this.serverName = this.server.name;
@@ -248,15 +259,16 @@ struct Index {
     }, 2000);
   }
 
-  private async load(trail: Folder[], page: number, sort: number = this.sort, desc: boolean = this.desc): Promise<void> {
+  private async load(trail: Folder[], page: number, sort: number = this.sort, desc: boolean = this.desc,
+    pageSize: number = this.pageSize): Promise<void> {
     const server = this.server;
     if (!server) {
       return;
     }
     const dir = trail.length ? trail[trail.length - 1].item : undefined;
-    let result = await listFiles(server, dir, page, SORT_KEYS[sort], desc);
+    let result = await listFiles(server, dir, page, SORT_KEYS[sort], desc, pageSize);
     if (page > result.totalPages) {
-      result = await listFiles(server, dir, result.totalPages, SORT_KEYS[sort], desc);
+      result = await listFiles(server, dir, result.totalPages, SORT_KEYS[sort], desc, pageSize);
     }
     const protect = result.items.some((entry: FileItem) => entry.rights?.protectScreen === true);
     if (protect) {
@@ -268,6 +280,13 @@ struct Index {
         throw new ClientError('当前窗口不支持隐私保护，不能展示受限内容');
       }
     }
+    const sizeChanged = this.pageSize !== pageSize;
+    if (sizeChanged || sort !== this.sort || desc !== this.desc) {
+      trail = trail.map((entry: Folder): Folder => {
+        return { item: entry.item, parentPage: 1 };
+      });
+    }
+    this.pageSize = pageSize;
     this.entries = result.items;
     this.sort = sort;
     this.desc = desc;
@@ -277,6 +296,9 @@ struct Index {
     this.trail = trail;
     if (this.listVisible && this.entries.length) {
       this.scroller.scrollToIndex(0);
+    }
+    if (sizeChanged) {
+      await savePageSize(pageSize);
     }
   }
 
@@ -437,15 +459,22 @@ struct Index {
     }.width('100%').layoutWeight(1).divider({ strokeWidth: 0.5, color: $r('sys.color.comp_divider') })
       .onAppear(() => { this.listVisible = true; })
       .onDisAppear(() => { this.listVisible = false; })
-    if (this.pages > 1) {
-      Row({ space: 14 }) {
-        Button('上一页').buttonStyle(ButtonStyleMode.TEXTUAL).enabled(this.page > 1)
+    Row({ space: 6 }) {
+      Select([{ value: PAGE_LABELS[0] }, { value: PAGE_LABELS[1] }, { value: PAGE_LABELS[2] }, { value: PAGE_LABELS[3] }])
+        .selected(PAGE_SIZES.indexOf(this.pageSize)).value(PAGE_LABELS[PAGE_SIZES.indexOf(this.pageSize)])
+        .onSelect((index: number) => this.run(() => this.load(this.trail, 1, this.sort, this.desc, PAGE_SIZES[index])))
+      if (this.pages > 1) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(16)
+        }.buttonStyle(ButtonStyleMode.NORMAL).accessibilityText('上一页').enabled(this.page > 1)
           .onClick(() => this.run(() => this.load(this.trail, this.page - 1)))
-        Text(this.page.toString() + ' / ' + this.pages.toString()).fontSize(14)
-        Button('下一页').buttonStyle(ButtonStyleMode.TEXTUAL).enabled(this.page < this.pages)
+        Text(this.page.toString() + ' / ' + this.pages.toString()).fontSize(14).layoutWeight(1).textAlign(TextAlign.Center)
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16)
+        }.buttonStyle(ButtonStyleMode.NORMAL).accessibilityText('下一页').enabled(this.page < this.pages)
           .onClick(() => this.run(() => this.load(this.trail, this.page + 1)))
-      }.enabled(!this.busy)
-    }
+      }
+    }.width('100%').enabled(!this.busy)
   }
 
   @Builder

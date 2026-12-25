@@ -53,6 +53,15 @@ export class UpdateOptions {
   skipped: string = '';
 }
 
+export async function readPageSize(): Promise<number> {
+  const value = await read('lanfile.pageSize');
+  return value ? Number(value) : 50;
+}
+
+export async function savePageSize(size: number): Promise<void> {
+  await write('lanfile.pageSize', size.toString());
+}
+
 export async function updateOptions(): Promise<UpdateOptions> {
   const value = await read('lanfile.updates');
   return value ? JSON.parse(value) as UpdateOptions : new UpdateOptions();
