@@ -1223,7 +1223,7 @@ private struct ZoomPhoto: UIViewRepresentable {
             addGestureRecognizer(single)
             addGestureRecognizer(double)
             for direction: UISwipeGestureRecognizer.Direction in [.left, .right] {
-                let swipe = UISwipeGestureRecognizer(target: self, action: #selector(move(_:)))
+                let swipe = UISwipeGestureRecognizer(target: self, action: #selector(changePhoto(_:)))
                 swipe.direction = direction
                 addGestureRecognizer(swipe)
             }
@@ -1257,7 +1257,7 @@ private struct ZoomPhoto: UIViewRepresentable {
             panGestureRecognizer.isEnabled = zoomScale > 1
         }
         @objc private func tap() { toggle?() }
-        @objc private func move(_ gesture: UISwipeGestureRecognizer) {
+        @objc private func changePhoto(_ gesture: UISwipeGestureRecognizer) {
             if zoomScale <= 1 { step?(gesture.direction == .left ? 1 : -1) }
         }
         @objc private func enlarge(_ gesture: UITapGestureRecognizer) {

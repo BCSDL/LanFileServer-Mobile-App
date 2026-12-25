@@ -5,6 +5,12 @@ Kotlin Multiplatform native client for [LanFileServer](https://github.com/BCSDL/
 The [HarmonyOS ARM64 client](harmonyApp/README.md) uses ArkUI and a native Kotlin protocol library.
 It is currently a read-only preview build, with separate build and device-signing steps.
 
+## 3.1 配对与预览
+
+Android、iPhone 和 iPad 首选扫码配对。局域网自签名服务器升级到 3.1 后，也可以在管理页生成配对二维码，向 App 输入同页的地址（例如 192.168.137.1:5443）和 **8 位手动配对码**，直接按「提交配对」，再在电脑审批。不需要先按「检测」。手输码两分钟有效，最多五次验证，换码后旧码失效。请勿通过聊天发送配对码。公网或正式证书模式使用原有的 HTTPS 地址和安全码。
+
+图片默认适配窗口，双击或双指缩放，恢复原比例后左右滑动可切换当前目录中有预览权限的图片。图片和视频支持全屏。播放仍按移动设备的解码能力决定，视频封面缺失不代表不能播放。
+
 ## 3.0 原文件访问
 
 预览直接读取经过授权的原文件。服务端不再转换图片、转码或生成 HLS。本机无法解码时，仅有下载权限才能另存。Android 用本机图片解码器与 PDF 渲染器，iOS 使用 PDFKit、系统图片解码和 Quick Look。移动端均不修改原件。
@@ -19,7 +25,7 @@ It is currently a read-only preview build, with separate build and device-signin
 
 横屏可用宽度至少为 900 pt/dp 时，左边是设置，右边是文件，两侧分别滚动。下载完成后的「打开」直接预览本地文件，「分享」单独唤起系统分享面板。
 
-3.0 服务端不生成缩略图。仅在允许预览并且同一配对服务器支持校验范围读取时，客户端按需读取不超过 2 MiB 的图片，在本机缩小；较大图片保留类型图标，仍可手动预览。旧版服务端继续使用其缩略图接口。
+3.0 以后的服务端不生成缩略图。Android 与苹果 3.1 在有预览权且服务端支持校验范围读取时，按需读取最大 16 MiB 的压缩图片，本地降采样。单张大图可能需要传输整个原件。缩略图仅保存在内存；在非受保护目录预取下一张不超过 6 MiB 的图片封面。视频封面尝试多个时间点，最多读取 8 MiB。超限或解码失败时仍可点文件名预览。
 
 ## 音视频预览（1.8.0）
 
