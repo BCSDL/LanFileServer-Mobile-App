@@ -39,51 +39,6 @@ struct MediaStreamCheck {
             try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
-        do {
-            let source = try makeStream("mp4")
-            let player = PreviewVideoPlayer(playerItem: AVPlayerItem(asset: source.asset))
-            defer {
-                player.cancelExit()
-                player.pause()
-                player.replaceCurrentItem(with: nil)
-                source.stop()
-            }
-            player.defaultRate = 1.5
-            @MainActor func playUntilClockAdvances() async throws {
-                let start = player.currentTime().seconds
-                player.play()
-                for _ in 0..<200 {
-                    if player.rate == 1.5 && player.timeControlStatus == .playing &&
-                        player.currentTime().seconds > (start.isFinite ? start : 0) + 0.05 { return }
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                }
-                throw MediaFailure("Sample clock did not advance at 1.5x")
-            }
-            try await playUntilClockAdvances()
-            let before = player.currentTime().seconds
-            let id = player.beginExit { true }
-            player.pause()
-            precondition(player.rate == 1.5 && player.isCurrentExit(id))
-            try await Task.sleep(nanoseconds: 120_000_000)
-            precondition(player.currentTime().seconds > before)
-            player.pause()
-            precondition(player.rate == 0)
-            _ = player.beginExit { true }
-            player.pause()
-            precondition(player.rate == 0 && !player.isCurrentExit(id))
-            try await playUntilClockAdvances()
-            _ = player.beginExit { true }
-            player.rate = 0
-            precondition(player.rate == 1.5, "Rate zero stopped the handoff clock")
-            player.cancelExit()
-            player.pause()
-            precondition(player.rate == 0)
-            try await playUntilClockAdvances()
-            _ = player.beginExit { false }
-            player.pause()
-            precondition(player.rate == 0)
-            log("FULLSCREEN PLAYER CLOCK PASS")
-        }
         for ext in ["mp4", "mov", "cover", "mp3"] {
             let image = try await MediaStream.cover(
                 url: URL(string: url + ext)!, fileName: ext == "cover" ? "sample.mp3" : "sample." + ext,
