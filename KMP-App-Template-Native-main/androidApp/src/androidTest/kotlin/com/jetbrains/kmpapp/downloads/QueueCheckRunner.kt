@@ -36,7 +36,7 @@ class QueueCheckRunner : Instrumentation() {
 
     override fun callActivityOnCreate(activity: Activity, icicle: Bundle?) {
         super.callActivityOnCreate(activity, icicle)
-        if (media == "rotation" && activity is com.jetbrains.kmpapp.MainActivity) {
+        if (media in listOf("rotation", "lock") && activity is com.jetbrains.kmpapp.MainActivity) {
             rotation.show(activity, requireNotNull(expectedPin))
         }
     }
@@ -61,8 +61,13 @@ class QueueCheckRunner : Instrumentation() {
                 finish(Activity.RESULT_OK, report)
                 return
             }
-            if (media == "true" || media == "rotation") {
-                val summary = if (media == "rotation") rotation.run(this) else checkMedia(requireNotNull(expectedPin))
+            if (media == "split") {
+                report.putString("stream", checkSeparatedTracks(requireNotNull(expectedPin)))
+                finish(Activity.RESULT_OK, report)
+                return
+            }
+            if (media in listOf("true", "rotation", "lock")) {
+                val summary = if (media == "true") checkMedia(requireNotNull(expectedPin)) else rotation.run(this, media == "lock")
                 report.putString("stream", summary)
                 finish(Activity.RESULT_OK, report)
                 return
@@ -137,6 +142,24 @@ class QueueCheckRunner : Instrumentation() {
             val error = runCatching { fetch() }.exceptionOrNull()
             check((error as? com.jetbrains.kmpapp.data.LanApiException)?.statusCode == 422 && part.length() == 0L)
             check(fetch() == item.size && part.readBytes().contentEquals(expected))
+            val client = transferClient(server)
+            val request = okhttp3.Request.Builder().url(server.baseUrl + "/api/stream?rootId=test&path=/large.bin")
+                .header("Authorization", "Bearer " + server.token).header("Range", "bytes=0-33554431").build()
+            val start = System.nanoTime()
+            client.newCall(request).execute().use { response ->
+                check(response.code == 206)
+                val chunk = ByteArray(128 * 1024)
+                var total = 0L
+                val input = response.body.byteStream()
+                while (true) {
+                    val length = input.read(chunk)
+                    if (length < 0) break
+                    total += length
+                }
+                check(total == 33554432L)
+                val mbps = total * 8000L / (System.nanoTime() - start)
+                sendStatus(1, Bundle().apply { putString("stream", "HTTPS over ADB: $mbps Mbps\n") })
+            }
             val api = com.jetbrains.kmpapp.data.LanFileServerApi(Json, com.jetbrains.kmpapp.data.lanTransports(Json))
             runBlocking {
                 check(api.downloadTo(server, listOf(item), false, part.path) == item.size)

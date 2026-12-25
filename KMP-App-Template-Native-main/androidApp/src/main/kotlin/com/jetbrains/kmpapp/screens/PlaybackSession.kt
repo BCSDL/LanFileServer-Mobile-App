@@ -14,6 +14,9 @@ import com.jetbrains.kmpapp.data.PreviewContent
 
 /** 旋转只替换显示窗口，不重启媒体流。会话不持有 Activity，也不把凭据写进保存状态。 */
 internal class PlaybackSession : ViewModel(), Player.Listener {
+    var allowLockedPlayback by mutableStateOf(false)
+    var speed by mutableStateOf(1f)
+        private set
     private var source: PreviewContent? = null
     var player by mutableStateOf<ExoPlayer?>(null)
         private set
@@ -55,6 +58,14 @@ internal class PlaybackSession : ViewModel(), Player.Listener {
         }
     }
 
+    fun screenLocked() {
+        if (!allowLockedPlayback) player?.pause()
+    }
+
+    override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
+        speed = playbackParameters.speed
+    }
+
     override fun onPlayerError(error: PlaybackException) {
         failure = playbackMessage(error)
     }
@@ -87,6 +98,8 @@ internal class PlaybackSession : ViewModel(), Player.Listener {
     fun close() {
         releasePlayer()
         source = null
+        allowLockedPlayback = false
+        speed = 1f
         software = false
         failure = null
     }

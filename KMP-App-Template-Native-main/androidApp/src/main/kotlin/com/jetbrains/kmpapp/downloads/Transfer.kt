@@ -219,15 +219,21 @@ internal class TransferEngine(
                     // 必须先截断旧内容，再持久化新版本标识。
                     checkpoint(task.copy(bytes = count, total = plan.total, tag = plan.tag, verifyDownload = required))
                     val input = it.body.byteStream()
-                    val chunk = ByteArray(32 * 1024)
-                    while (true) {
-                        val read = input.read(chunk)
-                        if (read < 0) break
-                        if (plan.total >= 0 && count + read > plan.total) throw IOException("响应长度超出预期")
-                        bandwidth?.pace(read) { if (call.isCanceled()) throw InterruptedTask() }
-                        output.write(chunk, 0, read)
-                        count += read
-                        progress(count)
+                    val sink = output.buffered(128 * 1024)
+                    val chunk = ByteArray(128 * 1024)
+                    try {
+                        while (true) {
+                            val read = input.read(chunk)
+                            if (read < 0) break
+                            if (plan.total >= 0 && count + read > plan.total) throw IOException("响应长度超出预期")
+                            bandwidth?.pace(read) { if (call.isCanceled()) throw InterruptedTask() }
+                            sink.write(chunk, 0, read)
+                            count += read
+                            progress(count)
+                        }
+                    } finally {
+                        // 暂停或断线也保留已经接收的尾块，续传以磁盘长度为准。
+                        sink.flush()
                     }
                     if (plan.total >= 0 && count != plan.total) throw IOException("文件传输中断")
                     output.fd.sync()

@@ -1,7 +1,7 @@
 // Local-only test service. Every artifact, including the TLS identity, lives in a fresh temp directory.
 import { execFileSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
-import { createReadStream, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { openSync, closeSync, writeSync, appendFileSync, writeFileSync, createReadStream, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,12 +17,23 @@ const samples = new Map();
 function sample(ext, mime, input, args) {
     const path = join(dir, 'sample.' + ext);
     execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', input,
-        '-t', '6', ...args, path]);
+        '-t', ext === 'mp4' && process.argv.includes('--high-rate') ? '20' : '6', ...args, path]);
     samples.set(ext, { path, mime, size: statSync(path).size });
 }
 const video = 'testsrc2=size=320x180:rate=24';
 const h264 = ['-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-pix_fmt', 'yuv420p'];
-sample('mp4', 'video/mp4', video, [...h264, '-movflags', '+faststart']);
+if (process.argv.includes('--high-rate')) {
+    sample('mp4', 'video/mp4', 'testsrc2=size=1920x1080:rate=30', [...h264, '-b:v', '70M',
+        '-minrate', '70M', '-maxrate', '70M', '-bufsize', '70M', '-x264-params', 'nal-hrd=cbr',
+        '-movflags', '+faststart']);
+} else {
+    sample('mp4', 'video/mp4', video, [...h264, '-movflags', '+faststart']);
+}
+if (process.argv.includes('--apple')) {
+    sample('pipeline', 'video/mp4', 'testsrc2=size=640x360:rate=30', [...h264, '-b:v', '64M',
+        '-minrate', '64M', '-maxrate', '64M', '-bufsize', '64M', '-x264-params', 'nal-hrd=cbr',
+        '-movflags', '+faststart', '-f', 'mp4']);
+}
 sample('mov', 'video/quicktime', video, h264);
 sample('mkv', 'video/x-matroska', video, h264);
 sample('webm', 'video/webm', video, ['-an', '-c:v', 'libvpx', '-deadline', 'realtime', '-g', '24']);
@@ -37,15 +48,126 @@ for (const [ext, mime, codec] of [
     sample(ext, mime, 'anullsrc=r=48000:cl=stereo', ['-vn', '-c:a', codec]);
 }
 
+// Put the generated AAC chunks in a second, distant mdat so small audio reads alternate
+// with sequential video reads. Only the audio track's stco table is relocated.
+if (process.argv.includes('--apple') || process.argv.includes('--split')) {
+    const split = join(dir, 'split.mp4');
+    execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30',
+        '-f', 'lavfi', '-i', 'anoisesrc=color=pink:amplitude=0.01:seed=9:sample_rate=48000', '-t', '20',
+        ...h264.slice(1), '-b:v', '36M', '-minrate', '36M', '-maxrate', '36M', '-bufsize', '36M',
+        '-x264-params', 'nal-hrd=cbr', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', split]);
+    const data = readFileSync(split);
+    const normal = join(dir, 'normal.mp4');
+    writeFileSync(normal, data);
+    samples.set('normal', { path: normal, mime: 'video/mp4', size: data.length });
+    function boxes(from, end) {
+        for (let pos = from; pos + 8 <= end;) {
+            const size = data.readUInt32BE(pos);
+            if (size < 8 || pos + size > end) throw Error('Invalid synthetic MP4');
+            const name = data.toString('ascii', pos + 4, pos + 8);
+            if (['moov','trak','mdia','minf','stbl'].includes(name)) boxes(pos + 8, pos + size);
+            if (name === 'hdlr') audio = data.toString('ascii', pos + 16, pos + 20) === 'soun';
+            if (audio && name === 'stco') {
+                count = data.readUInt32BE(pos + 12);
+                for (let i = 0; i < count; i++) {
+                    const at = pos + 16 + i * 4;
+                    data.writeUInt32BE(data.readUInt32BE(at) + delta, at);
+                }
+            }
+            pos += size;
+        }
+    }
+    const start = data.indexOf('mdat') - 4;
+    const delta = data.length - start;
+    if (start < 0 || data.readUInt32BE(start) !== delta) throw Error('Unexpected fixture layout');
+    let count = 0, audio = false;
+    boxes(0, start);
+    if (count < 20) throw Error('Missing AAC chunk offsets');
+    writeFileSync(split, data);
+    appendFileSync(split, data.subarray(start));
+    samples.set('split', { path: split, mime: 'video/mp4', size: 2 * delta + start });
+}
+
+if (process.argv.includes('--apple')) {
+    // Keep the original visual chunks. Pack AAC chunks at 3 GiB in a separate mdat;
+    // a sparse "free" box avoids writing gigabytes of filler on the CI worker.
+    const long = join(dir, 'apart.mp4');
+    execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=60',
+        '-f', 'lavfi', '-i', 'anoisesrc=color=pink:amplitude=0.01:seed=22:sample_rate=48000', '-t', '166',
+        ...h264.slice(1), '-b:v', '36M', '-minrate', '36M', '-maxrate', '36M', '-bufsize', '36M',
+        '-x264-params', 'nal-hrd=cbr', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', long]);
+    const bytes = readFileSync(long);
+    const track = {};
+    function locate(begin, end, inSound = false) {
+        for (let p = begin; p + 8 <= end;) {
+            const n = bytes.readUInt32BE(p);
+            if (n < 8 || p + n > end) throw Error('Malformed MP4 box');
+            const type = bytes.toString('ascii', p + 4, p + 8);
+            if (type === 'hdlr') inSound = bytes.toString('ascii', p + 16, p + 20) === 'soun';
+            if (['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(type)) locate(p + 8, p + n, inSound);
+            if (inSound && ['stco', 'stsc', 'stsz'].includes(type)) track[type] = p;
+            p += n;
+        }
+    }
+    locate(0, bytes.length);
+    const {stco, stsc, stsz} = track;
+    const num = p => bytes.readUInt32BE(p);
+    if (!stco || !stsz || !stsc || num(stsz + 12) !== 0) throw Error('Missing variable AAC sample table');
+    const far = 3 * 1024 ** 3;
+    const chunks = [];
+    let sampleIndex = 0, entry = 0, dest = far + 8;
+    for (let i = 0; i < num(stco + 12); ++i) {
+        if (entry + 1 < num(stsc + 12) && num(stsc + 16 + (entry + 1) * 12) === i + 1) ++entry;
+        let size = 0;
+        for (let j = 0; j < num(stsc + 20 + entry * 12); ++j) size += num(stsz + 20 + 4 * sampleIndex++);
+        const p = stco + 16 + 4 * i;
+        const old = num(p);
+        chunks.push(bytes.subarray(old, old + size));
+        bytes.writeUInt32BE(dest, p);
+        dest += size;
+    }
+    if (sampleIndex !== num(stsz + 16) || dest <= far + 8) throw Error('Incomplete AAC track');
+    const fd = openSync(long, 'r+');
+    try {
+        const header = Buffer.alloc(8);
+        header.writeUInt32BE(far - bytes.length);
+        header.write('free', 4);
+        writeSync(fd, header, 0, 8, bytes.length);
+        header.writeUInt32BE(dest - far);
+        header.write('mdat', 4);
+        writeSync(fd, header, 0, 8, far);
+        const packed = Buffer.concat(chunks);
+        writeSync(fd, packed, 0, packed.length, far + 8);
+        writeSync(fd, bytes, 0, stco + 16 + 4 * num(stco + 12), 0);
+    } finally { closeSync(fd); }
+    samples.set('apart', { path: long, mime: 'video/mp4', size: dest });
+}
+
 const art = join(dir, 'with-art.mp3');
 execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-i', samples.get('mp3').path,
     '-i', samples.get('mp4').path, '-map', '0:a:0', '-map', '1:v:0', '-frames:v', '1',
     '-c:a', 'copy', '-c:v', 'mjpeg', '-id3v2_version', '3', '-disposition:v', 'attached_pic', art]);
 samples.set('cover', { path: art, mime: 'audio/mpeg', size: statSync(art).size });
 
+const interrupted = new Set();
+let gate, overlapped = false;
+let splitRequests = 0, splitBytes = 0, longRequests = 0, longBytes = 0;
+const longSpans = [];
+function uniqueBytes(spans) {
+    let end = 0, unique = 0;
+    for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
+        unique += Math.max(0, b - Math.max(end, a));
+        end = Math.max(end, b);
+    }
+    return unique;
+}
+const androidStats = new Map();
 const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
     const url = new URL(req.url, 'https://localhost');
     const done = status => { res.writeHead(status); res.end(); };
+    if (url.pathname === '/apart-stats') return res.end(JSON.stringify([longRequests, longBytes, uniqueBytes(longSpans)]));
+    if (url.pathname === '/split-stats') return res.end(JSON.stringify([splitRequests,splitBytes]));
+    if (url.pathname === '/pipeline-result') return done(overlapped ? 204 : 409);
     if (url.pathname === '/api/ping') return done(200);
     if (url.pathname !== '/api/stream' || url.searchParams.get('rootId') !== 'test') return done(404);
     if (req.headers.authorization !== 'Bearer sample-only') return done(401);
@@ -58,25 +180,89 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
         res.on('close', () => console.log('slow closed'));
         return;
     }
-    const file = samples.get(ext);
+    const fixture = process.argv.includes('--apple') && ['busy','short','changed'].includes(ext);
+    const file = samples.get(fixture ? 'mp4' : ext);
     if (!file) return done(404);
     const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
     const first = match ? Number(match[1]) : 0;
     const last = Math.min(match?.[2] ? Number(match[2]) : file.size - 1, file.size - 1);
     if (first > last) return done(416);
+    const payload = fixture && last - first > 1;
+    if (payload && ext === 'busy' && !interrupted.has(ext)) {
+        interrupted.add(ext);
+        res.setHeader('Retry-After', '1');
+        return done(429);
+    }
     res.setHeader('Accept-Ranges', 'bytes');
+    if (ext === 'apart' || ext === 'pipeline') res.setHeader('X-LFS-Session-Cache', 'allow');
     res.setHeader('Content-Type', file.mime);
     res.setHeader('Content-Length', last - first + 1);
-    res.setHeader('ETag', '"sample-v1"');
+    res.setHeader('ETag', payload && ext === 'changed' ? '"sample-v2"' : '"sample-v1"');
     if (match) res.setHeader('Content-Range', 'bytes ' + first + '-' + last + '/' + file.size);
     res.writeHead(match ? 206 : 200);
+    if (payload && ext === 'short' && !interrupted.has(ext)) {
+        interrupted.add(ext);
+        res.write(readFileSync(file.path).subarray(first, first + 2048));
+        setTimeout(() => res.destroy(), 100);
+        return;
+    }
+    // Hold the first range open after 1 MiB. A second range should arrive while it is in flight.
+    if (ext === 'pipeline' && last - first > 1024 * 1024) {
+        if (first === 0 && !interrupted.has(ext)) {
+            interrupted.add(ext);
+            const prefix = createReadStream(file.path, { start: 0, end: 1024 * 1024 - 1 });
+            const resume = () => {
+                if (gate !== resume) return;
+                gate = null;
+                if (res.destroyed) return;
+                const tail = () => {
+                    if (res.destroyed) return;
+                    const rest = createReadStream(file.path, { start: 1024 * 1024, end: last });
+                    res.on('close', () => rest.destroy());
+                    rest.pipe(res);
+                };
+                if (prefix.readableEnded) tail();
+                else prefix.once('end', tail);
+            };
+            gate = resume;
+            prefix.pipe(res, { end: false });
+            res.on('close', () => { if (gate === resume) gate = null; prefix.destroy(); });
+            setTimeout(resume, 1800).unref();
+            return;
+        }
+        if (gate && first === 8 * 1024 * 1024 && req.headers['if-range'] === '"sample-v1"') {
+            overlapped = true;
+            console.log('Adjacent range started before original range finished');
+            gate();
+        }
+    }
     const stream = createReadStream(file.path, { start: first, end: last });
+    if (ext === 'apart') {
+        longRequests++;
+        const span = [first, first];
+        longSpans.push(span);
+        stream.on('data', chunk => { longBytes += chunk.length; span[1] += chunk.length; });
+    }
+    if (ext === 'split' || (ext === 'normal' && process.argv.includes('--split'))) {
+        splitRequests++;
+        const stats = androidStats.get(ext) ?? { requests: 0, bytes: 0 };
+        stats.requests++;
+        androidStats.set(ext, stats);
+        stream.on('data', chunk => { splitBytes += chunk.length; stats.bytes += chunk.length; });
+    }
     res.on('close', () => stream.destroy());
     stream.pipe(res);
     console.log(ext, res.statusCode, first, last);
 });
 server.listen(19847, '127.0.0.1', () => console.log('READY', pin));
-const stop = () => { server.close(); server.closeAllConnections(); process.exit(0); };
+const stop = () => {
+    if (process.argv.includes('--split')) {
+        for (const [kind, stats] of androidStats) console.log('SUMMARY', kind, stats.requests, stats.bytes);
+    }
+    server.close();
+    server.closeAllConnections();
+    process.exit(0);
+};
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
 process.stdin.on('data', text => { if (text.toString().trim() === 'stop') stop(); });

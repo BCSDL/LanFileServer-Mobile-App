@@ -234,8 +234,8 @@ fun LanFileClientScreen() {
             defaultTree = uri
         }.onFailure { viewModel.reportError("无法保留目录授权，请重新选择下载目录") }
     }
-    var pendingDeleteItems by remember { mutableStateOf<List<FileItem>>(emptyList()) }
-    var pendingRenameItem by remember { mutableStateOf<FileItem?>(null) }
+    var pendingDeleteItems by remember(state.selectedServer, state.breadcrumbs) { mutableStateOf<List<FileItem>>(emptyList()) }
+    var pendingRenameItem by remember(state.selectedServer, state.breadcrumbs) { mutableStateOf<FileItem?>(null) }
     var renameText by remember { mutableStateOf("") }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) Toast.makeText(context, "可在传输队列中查看进度", Toast.LENGTH_SHORT).show()
@@ -1983,7 +1983,30 @@ private fun StreamPlayer(
             if (activity?.isChangingConfigurations != true) session.close()
         }
     }
+    val app = context.applicationContext
+    fun checkScreen() {
+        val power = app.getSystemService(android.os.PowerManager::class.java)
+        val keyguard = app.getSystemService(android.app.KeyguardManager::class.java)
+        if (!power.isInteractive || keyguard.isKeyguardLocked) session.screenLocked()
+    }
+    DisposableEffect(app, session) {
+        // 不把旋转引起的 Activity 重建当成锁屏。解锁后由用户决定何时继续。
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_SCREEN_OFF) session.screenLocked()
+            }
+        }
+        ContextCompat.registerReceiver(app, receiver, android.content.IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+        checkScreen()
+        onDispose { app.unregisterReceiver(receiver) }
+    }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) { checkScreen() }
     val player = session.player
+    var showSpeed by rememberSaveable { mutableStateOf(false) }
+    if (showSpeed && player != null) {
+        PlaybackSpeedPicker(session.speed, { player.setPlaybackSpeed(it); showSpeed = false }, { showSpeed = false })
+    }
     val waiting = session.waiting
     val failure = session.failure
     LaunchedEffect(player, waiting, failure) {
@@ -1993,9 +2016,15 @@ private fun StreamPlayer(
         }
     }
     Column(modifier) {
-        if (!immersive) Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = session.software, onCheckedChange = { session.restart(context, it) })
-            Text("优先本机软解", style = MaterialTheme.typography.labelSmall)
+        if (!immersive) FlowRow(verticalArrangement = Arrangement.Center) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = session.software, onCheckedChange = { session.restart(context, it) })
+                Text("优先本机软解", style = MaterialTheme.typography.labelSmall)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = session.allowLockedPlayback, onCheckedChange = { session.allowLockedPlayback = it })
+                Text("允许锁屏播放", style = MaterialTheme.typography.labelSmall)
+            }
         }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
         val message = failure
@@ -2009,16 +2038,67 @@ private fun StreamPlayer(
                 modifier = Modifier.fillMaxSize(),
                 factory = {
                     PlayerView(it).apply {
+                        val controls = findViewById<android.widget.LinearLayout>(androidx.media3.ui.R.id.exo_basic_controls)
+                        val settings = findViewById<android.view.View>(androidx.media3.ui.R.id.exo_settings)
+                        if (controls != null && settings != null) {
+                            val speed = android.widget.Button(it, null, android.R.attr.borderlessButtonStyle).apply {
+                                tag = "media-speed"
+                                contentDescription = "选择播放倍速"
+                                setTextColor(android.graphics.Color.WHITE)
+                                isAllCaps = false
+                                textSize = 14f
+                                minWidth = 0
+                                minimumWidth = 0
+                                setPadding(0, 0, 0, 0)
+                                setOnClickListener { showSpeed = true }
+                            }
+                            controls.addView(speed, controls.indexOfChild(settings),
+                                android.widget.LinearLayout.LayoutParams((60 * resources.displayMetrics.density).toInt(), -1))
+                        }
                         if (preview.kind == PreviewKind.Audio) controllerShowTimeoutMs = 0
                     }
                 },
                 onRelease = { it.player = null },
-                update = { it.player = player },
+                update = {
+                    it.player = player
+                    it.findViewWithTag<android.widget.Button>("media-speed")?.text = speedLabel(session.speed)
+                },
             )
             if (waiting) CircularProgressIndicator()
         } else {
             CircularProgressIndicator()
         }
+        }
+    }
+}
+
+private fun speedLabel(rate: Float) = rate.toString().removeSuffix(".0") + "×"
+
+@Composable
+private fun PlaybackSpeedPicker(rate: Float, choose: (Float) -> Unit, dismiss: () -> Unit) {
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.safeDrawingPadding().padding(12.dp).widthIn(max = 380.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(12.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("播放倍速", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    IconButton(onClick = dismiss) { Icon(Icons.Default.Close, "关闭倍速选择") }
+                }
+                for (row in listOf(listOf(1f, 1.25f, 1.5f, 2f), listOf(.25f, .5f, .75f, 1.75f))) {
+                    Row(Modifier.fillMaxWidth()) {
+                        for (value in row) {
+                            val modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                            if (rate == value) {
+                                Button(onClick = { choose(value) }, modifier = modifier,
+                                    contentPadding = PaddingValues(0.dp)) { Text(speedLabel(value)) }
+                            } else {
+                                TextButton(onClick = { choose(value) }, modifier = modifier,
+                                    contentPadding = PaddingValues(0.dp)) { Text(speedLabel(value)) }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

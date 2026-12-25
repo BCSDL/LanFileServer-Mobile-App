@@ -257,37 +257,31 @@ class LanFileServerApi(
         files: List<UploadFile>,
     ): FileMutationResponse {
         require(files.isNotEmpty()) { "请选择要上传的文件" }
-        return try {
-            val hashes = files.map { hashFile(it.localPath) }
-            paired(server).post("${server.baseUrl()}/api/upload") {
-                transfer(server)
-                parameter("rootId", rootId)
-                parameter("path", path)
-                setBody(
-                    MultiPartFormDataContent(
-                        formData {
-                            files.forEachIndexed { index, file ->
-                                append(
-                                    key = "files",
-                                    value = ChannelProvider(file.size) {
-                                        ByteReadChannel(SystemFileSystem.source(Path(file.localPath)).buffered())
-                                    },
-                                    headers = Headers.build {
-                                        append("X-Content-SHA256", hashes[index])
-                                        append(HttpHeaders.ContentDisposition, "filename=\"${file.name.toMultipartFileName()}\"")
-                                        append(HttpHeaders.ContentType, file.contentType.ifBlank { "application/octet-stream" })
-                                    },
-                                )
-                            }
+        val hashes = files.map { hashFile(it.localPath) }
+        return paired(server).post("${server.baseUrl()}/api/upload") {
+            transfer(server)
+            parameter("rootId", rootId)
+            parameter("path", path)
+            setBody(
+                MultiPartFormDataContent(
+                    formData {
+                        files.forEachIndexed { index, file ->
+                            append(
+                                key = "files",
+                                value = ChannelProvider(file.size) {
+                                    ByteReadChannel(SystemFileSystem.source(Path(file.localPath)).buffered())
+                                },
+                                headers = Headers.build {
+                                    append("X-Content-SHA256", hashes[index])
+                                    append(HttpHeaders.ContentDisposition, "filename=\"${file.name.toMultipartFileName()}\"")
+                                    append(HttpHeaders.ContentType, file.contentType.ifBlank { "application/octet-stream" })
+                                },
+                            )
                         }
-                    )
+                    }
                 )
-            }.checkedBody()
-        } finally {
-            files.forEach { file ->
-                runCatching { SystemFileSystem.delete(Path(file.localPath), mustExist = false) }
-            }
-        }
+            )
+        }.checkedBody()
     }
 
     /** 删除一个或多个文件/文件夹。 */
@@ -296,7 +290,7 @@ class LanFileServerApi(
         return paired(server).post("${server.baseUrl()}/api/files/delete") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             contentType(ContentType.Application.Json)
-            setBody(BatchFileRequest(items.map { FileSelection(rootId = it.rootId, path = it.path) }))
+            setBody(BatchFileRequest(items.map { FileSelection(rootId = it.rootId, path = it.path, etag = it.etag) }))
         }.checkedBody()
     }
 
@@ -305,7 +299,7 @@ class LanFileServerApi(
         return paired(server).post("${server.baseUrl()}/api/files/rename") {
             header(HttpHeaders.Authorization, "Bearer ${server.token}")
             contentType(ContentType.Application.Json)
-            setBody(FileRenameRequest(rootId = item.rootId, path = item.path, newName = newName))
+            setBody(FileRenameRequest(rootId = item.rootId, path = item.path, newName = newName, etag = item.etag))
         }.checkedBody()
     }
 

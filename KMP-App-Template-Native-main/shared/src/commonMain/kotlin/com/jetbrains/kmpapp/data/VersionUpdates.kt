@@ -23,7 +23,7 @@ data class UpdateSettings(
     val latest: String = "",
     val page: String = "",
 ) {
-    val current: String get() = "3.1.1"
+    val current: String get() = "3.1.2"
     val available: Boolean get() = newerRelease(latest, current) && latest != skipped && validPage(page)
     fun due(now: Long): Boolean = enabled && (lastCheck <= 0 || now < lastCheck || now - lastCheck >= 86_400_000L)
 

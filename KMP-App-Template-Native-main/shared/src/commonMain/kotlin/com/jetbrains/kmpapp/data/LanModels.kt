@@ -119,7 +119,7 @@ data class FileItem(
     }
 }
 
-fun FileItem.fileKey(): String = listOf(rootId, path, name, type).joinToString("|")
+fun FileItem.fileKey(): String = listOf(rootId, path, name, type, etag).joinToString("|")
 
 enum class FileSortKey(val apiValue: String) {
     Name("name"),
@@ -235,6 +235,7 @@ data class DownloadedFile(
 data class FileSelection(
     val rootId: String = "",
     val path: String = "",
+    val etag: String = "",
 )
 
 /** 从系统文件选择器复制到应用临时目录后准备流式上传的文件。 */
@@ -250,6 +251,15 @@ data class FileRenameRequest(
     val rootId: String,
     val path: String,
     val newName: String,
+    val etag: String = "",
+)
+
+@Serializable
+data class FileMutationResult(
+    val rootId: String,
+    val path: String,
+    val status: String,
+    val message: String = "",
 )
 
 @Serializable
@@ -258,6 +268,7 @@ data class FileMutationResponse(
     val count: Int = 0,
     val deletedCount: Int = 0,
     val missingCount: Int = 0,
+    val results: List<FileMutationResult> = emptyList(),
     val item: FileItem? = null,
 )
 

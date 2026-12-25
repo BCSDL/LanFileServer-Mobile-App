@@ -20,6 +20,47 @@ class FileNavigationTest {
         baseUrl = "https://localhost:5443", token = "test")
 
     @Test
+    fun expiredSessionKeepsOtherServerAndRenewedPairing() {
+        val other = server.copy(serverId = "other", token = "other-token")
+        val item = FileItem("root", "v.txt", "/v.txt", etag = "old")
+        val task = DownloadTask("a", server.serverId, "a", listOf(item), DownloadTaskKind.Files)
+        val second = task.copy(id = "b", serverId = other.serverId)
+        val state = LanClientUiState(servers = listOf(server, other), selectedServerId = other.serverId,
+            files = listOf(item), selectedFileKeys = setOf(item.fileKey()), filePage = 2,
+            downloadQueue = listOf(task, second))
+        assertEquals(state, state.withoutSession(server.copy(token = "obsolete"), "expired"))
+        val remaining = state.withoutSession(server, "expired")
+        assertEquals(other, remaining.selectedServer)
+        assertEquals(2, remaining.filePage)
+        assertEquals(listOf(item), remaining.selectedItems)
+        assertEquals(DownloadTaskStatus.Failed, remaining.downloadQueue.first().status)
+        assertEquals(second, remaining.downloadQueue.last())
+        assertTrue(state.copy(files = listOf(item.copy(etag = "new"))).selectedItems.isEmpty())
+        assertTrue(state.withoutSession(other, "expired").files.isEmpty())
+    }
+
+    @Test
+    fun mutationRequestsCarryListingVersionAndDecodeFailures() = runBlocking {
+        val item = FileItem("root", "v.txt", "/v.txt", etag = "5-42")
+        val engine = MockEngine { request ->
+            val json = (request.body as io.ktor.http.content.OutgoingContent.ByteArrayContent).bytes().decodeToString()
+            assertTrue(json.contains("\"etag\":\"5-42\""))
+            respond("""{"results":[{"rootId":"root","path":"/v.txt","status":"failed"}]}""",
+                headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val client = HttpClient(engine) { install(ContentNegotiation) { json() } }
+        try {
+            val api = LanFileServerApi(client, Json)
+            assertEquals("failed", api.deleteFiles(server, listOf(item)).results.single().status)
+            api.renameFile(server, item, "b.txt")
+            assertEquals(2, engine.requestHistory.size)
+        } finally {
+            client.close()
+            engine.close()
+        }
+    }
+
+    @Test
     fun backRestoresParentPageAndStopsAtServerRoot() {
         val root = LanClientUiState(servers = listOf(server), selectedServerId = server.serverId,
             pageSize = 20, filePage = 2, pageCount = 3)

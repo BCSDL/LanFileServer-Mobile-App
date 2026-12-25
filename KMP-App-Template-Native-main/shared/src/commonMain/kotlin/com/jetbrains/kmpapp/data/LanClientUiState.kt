@@ -24,6 +24,7 @@ data class LanClientUiState(
     val pendingStatus: String? = null,
     val isLoading: Boolean = false,
     val isSyncing: Boolean = false,
+    val retryUploadCount: Int = 0,
     val themeMode: ThemeMode = ThemeMode.System,
     val sortKey: FileSortKey = FileSortKey.Name,
     val sortDirection: SortDirection = SortDirection.Asc,
@@ -41,6 +42,30 @@ data class LanClientUiState(
     val selectedServer: PairedServer?
         get() = servers.firstOrNull { it.serverId == selectedServerId }
 
+    internal fun ownsSession(server: PairedServer): Boolean =
+        servers.any { it.serverId == server.serverId && it.token == server.token }
+
+    internal fun sameListing(other: LanClientUiState): Boolean =
+        selectedServer == other.selectedServer && breadcrumbs == other.breadcrumbs &&
+            filePage == other.filePage && pageSize == other.pageSize &&
+            sortKey == other.sortKey && sortDirection == other.sortDirection
+
+    /** 后台任务只能使原配对失效，不能清空其他服务器的页面或队列。 */
+    fun withoutSession(server: PairedServer, message: String): LanClientUiState {
+        if (!ownsSession(server)) return this
+        val remaining = servers.filterNot { it.serverId == server.serverId }
+        val next = copy(servers = remaining, downloadQueue = downloadQueue.map {
+            if (it.serverId == server.serverId && it.status in setOf(DownloadTaskStatus.Running, DownloadTaskStatus.Queued))
+                it.copy(status = DownloadTaskStatus.Failed, message = message)
+            else it
+        })
+        if (selectedServerId != server.serverId) return next
+        return next.enteringFolder(listOf(Breadcrumb("共享目录", null, "/"))).copy(
+            selectedServerId = remaining.firstOrNull()?.serverId, error = message,
+            retryUploadCount = 0, isLoading = false, isSyncing = false,
+        )
+    }
+
     val canBrowse: Boolean
         get() = selectedServer != null
 
@@ -55,6 +80,7 @@ data class LanClientUiState(
         pageCount = 1,
         totalFiles = 0,
         files = emptyList(),
+        retryUploadCount = 0,
         selectedFileKeys = emptySet(),
         previewableFileKeys = emptySet(),
         preview = null,

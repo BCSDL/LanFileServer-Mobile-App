@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import ImageIO
+import CoreVideo
 
 /// 直接编译 App 的读取器，在 Mac 的 AVFoundation 上解码测试片，不使用客户文件。
 @main
@@ -9,25 +10,91 @@ struct MediaStreamCheck {
         FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 
+    static func checkSessionCache() {
+        let url = URL(string: "https://127.0.0.1/stream")!
+        func permits(_ status: Int, _ value: String?, eligible: Bool = true, tag: String? = "\"a\"") -> Bool {
+            var headers = value.map { ["X-LFS-Session-Cache": $0] } ?? [:]
+            headers["ETag"] = tag
+            return MediaScratch.permits(HTTPURLResponse(url: url, statusCode: status,
+                                                       httpVersion: nil, headerFields: headers)!, eligible: eligible)
+        }
+        precondition(!permits(206, nil) && !permits(206, "deny") && !permits(403, "allow"))
+        precondition(permits(206, "allow"))
+        precondition(!permits(206, "allow", eligible: permits(206, nil)))
+        precondition(!permits(206, "allow", tag: nil) && !permits(206, "allow", tag: "W/\"a\""))
+        let cache = MediaScratch()
+        let block = MediaReadPlan.block
+        precondition(Int64(MediaScratch.capacity) * block == 256 * 1024 * 1024)
+        cache.save(Data([1, 2]), at: 0)
+        precondition(cache.take(0) == nil)
+        cache.save(Data(repeating: 0, count: Int(block)) + Data(repeating: 1, count: Int(block)), at: 0)
+        for i in 2..<MediaScratch.capacity {
+            cache.save(Data(repeating: UInt8(i), count: Int(block)), at: Int64(i) * block)
+        }
+        precondition(cache.take(0)?.last == 0)
+        let last = block * 720
+        cache.save(Data(repeating: 111, count: Int(block)), at: last)
+        precondition(cache.take(block) == nil && cache.take(0)?.first == 0)
+        precondition(cache.take(last)?.last == 111 && cache.take(2 * block)?.first == 2)
+        precondition(MediaScratch().take(last) == nil)
+        log("SESSION CACHE / CAP / PERMISSIONS PASS")
+    }
+
     @MainActor
     static func main() async throws {
-        DispatchQueue.global().asyncAfter(deadline: .now() + 100) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 210) {
             log("Media verification timed out")
             exit(1)
         }
         precondition(VideoPlayback.speeds == [0.5, 1, 1.25, 1.5, 2])
+        var spans = MediaByteRanges()
+        spans.add(8, 4)
+        spans.add(0, 4)
+        spans.add(2, 8)
+        spans.add(5, 1)
+        precondition((0..<12).allSatisfy { spans.contains(Int64($0)) })
+        precondition(!spans.contains(12))
+        spans.add(16, 4)
+        precondition(!spans.contains(14) && spans.contains(16))
+        let block = MediaReadPlan.block
+        var plan = MediaReadPlan(memory: 4_100_000_000)
+        precondition(plan.slots == 8)
+        plan.visit(0)
+        plan.visit(720 * block)
+        precondition(plan.slots == 16)
+        for n in 1...22 { plan.visit(Int64(n) * block) }
+        plan.visit(block, refetch: true)
+        for n in 2...12 { plan.visit(Int64(n) * block) }
+        for n in 23...115 {
+            plan.visit(Int64(n) * block)
+            plan.visit(10 * block)
+            plan.visit(Int64(n - 15) * block)
+        }
+        precondition(plan.slots == 40 && plan.heads.count == 2)
+        precondition(plan.protects(10 * block) && plan.protects(115 * block))
+        precondition(plan.protects(100 * block) && !plan.protects(60 * block))
+        plan.reduceMemory()
+        precondition(plan.slots == 8)
+        let paced = (0..<1024).filter {
+            MediaReadPlan.paceReplay(openEnded: true, repeated: true, advanced: Int64($0) * 65536, remaining: 2 * block)
+        }
+        precondition(paced == [0, 1])
+        precondition(!MediaReadPlan.paceReplay(openEnded: false, repeated: true, advanced: 0, remaining: 2 * block))
+        precondition(!MediaReadPlan.paceReplay(openEnded: true, repeated: false, advanced: 0, remaining: 2 * block))
+        log("DUAL READ FRONTIERS / PRESSURE PASS")
+        checkSessionCache()
         let pin = CommandLine.arguments[1]
         let url = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2."
         func makeStream(_ ext: String, token: String = "sample-only", badPin: Bool = false) throws -> MediaStream {
             try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
-        for ext in ["mp4", "mov"] {
+        for ext in ["mp4", "mov", "busy", "short"] {
             let session = VideoPlayback()
             let start = ProcessInfo.processInfo.systemUptime
             var failure: String?
             session.onFailure = { failure = $0 }
-            session.start(url: url + ext, fileName: "sample." + ext, token: "sample-only", fingerprint: pin)
+            session.start(url: url + ext, fileName: ext == "mov" ? "sample.mov" : "sample.mp4", token: "sample-only", fingerprint: pin)
             let player = session.player
             for _ in 0..<250 {
                 if failure != nil || (player.timeControlStatus == .playing && player.currentTime().seconds > 0) { break }
@@ -38,6 +105,15 @@ struct MediaStreamCheck {
             }
             let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
             precondition(player.automaticallyWaitsToMinimizeStalling)
+            precondition(player.currentItem?.preferredForwardBufferDuration == 12)
+            if ext == "mp4" {
+                for second in [4, 1, 3] {
+                    await player.seek(to: CMTime(seconds: Double(second), preferredTimescale: 600),
+                                      toleranceBefore: .zero, toleranceAfter: .zero)
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                    precondition(player.currentTime().seconds >= Double(second) && failure == nil)
+                }
+            }
             player.pause()
             player.defaultRate = 1.5
             player.play()
@@ -47,6 +123,155 @@ struct MediaStreamCheck {
             precondition(player.rate == 0 && player.currentItem == nil && failure == nil)
             log("VIDEO START / SPEED / CLOSE PASS \(ext), clock advancing within \(ms) ms")
         }
+        // Force a watchdog failure while the server is holding an unanswered request.
+        let stalled = VideoPlayback(watchInterval: 3_000_000_000)
+        var timeoutMessage: String?
+        stalled.onFailure = { timeoutMessage = $0 }
+        stalled.start(url: url + "slow", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)
+        for _ in 0..<100 {
+            if timeoutMessage != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard timeoutMessage?.contains("超时") == true, stalled.player.currentItem == nil else {
+            throw MediaFailure("Watchdog failed to close stalled playback")
+        }
+        log("WATCHDOG CANCEL PASS")
+        timeoutMessage = nil
+        stalled.start(url: url + "mp4", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)
+        for _ in 0..<100 {
+            if timeoutMessage != nil || stalled.player.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard timeoutMessage == nil, stalled.player.currentTime().seconds > 0.05 else {
+            throw MediaFailure(timeoutMessage ?? "Playback failed to recover after timeout")
+        }
+        stalled.stop()
+        log("TIMEOUT AND RETRY PASS")
+
+        // 首段被测试服务暂时挂起；第二段必须重叠请求，并在 2 倍速下跨过多个窗口。
+        let pipeline = VideoPlayback()
+        var issue: String?
+        pipeline.onFailure = { issue = $0 }
+        pipeline.start(url: url + "pipeline", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)
+        let fast = pipeline.player
+        for _ in 0..<200 {
+            if issue != nil || fast.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard issue == nil, fast.currentTime().seconds > 0 else { throw MediaFailure(issue ?? "Pipeline startup failed") }
+        fast.rate = 2
+        let from = fast.currentTime().seconds
+        let began = ProcessInfo.processInfo.systemUptime
+        try await Task.sleep(nanoseconds: 1_800_000_000)
+        let playbackElapsed = ProcessInfo.processInfo.systemUptime - began
+        let advanced = fast.currentTime().seconds - from
+        guard issue == nil, advanced >= min(playbackElapsed * 1.75, 3.4) else {
+            throw MediaFailure(issue ?? "Slow 2x timeline: \(advanced) over \(playbackElapsed)s")
+        }
+        await fast.seek(to: CMTime(seconds: 0.5, preferredTimescale: 600),
+                        toleranceBefore: .zero, toleranceAfter: .zero)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        guard issue == nil, fast.currentTime().seconds > 0.5, fast.rate == 2 else {
+            throw MediaFailure(issue ?? "Pipeline seek failed")
+        }
+        pipeline.stop()
+        let probe = URL(string: "https://127.0.0.1:19847/pipeline-result")!
+        let verifier = PairedFileSession(url: probe, fingerprint: pin)
+        let check = URLSession(configuration: .ephemeral, delegate: verifier, delegateQueue: nil)
+        defer { check.invalidateAndCancel() }
+        let (_, response) = try await check.data(from: probe)
+        guard (response as? HTTPURLResponse)?.statusCode == 204 else {
+            throw MediaFailure("No adjacent request while first range was held")
+        }
+        log("OVERLAPPED RANGE / 2X / SEEK PASS \(advanced) over \(playbackElapsed)s")
+        let split = VideoPlayback()
+        var splitError: String?
+        split.onFailure = { splitError = $0 }
+        split.start(url: url + "split", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)
+        let tracksPlayer = split.player
+        for _ in 0..<200 {
+            if splitError != nil || tracksPlayer.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard splitError == nil, tracksPlayer.currentTime().seconds > 0 else {
+            throw MediaFailure(splitError ?? "Split tracks did not start")
+        }
+        tracksPlayer.rate = 2
+        let startSplit = tracksPlayer.currentTime().seconds
+        try await Task.sleep(nanoseconds: 4_000_000_000)
+        let delta = tracksPlayer.currentTime().seconds - startSplit
+        split.stop()
+        let (payload, _) = try await check.data(from: URL(string: "https://127.0.0.1:19847/split-stats")!)
+        let stats = try JSONDecoder().decode([Int].self, from: payload)
+        log("SPLIT TRACKS 2X: \(stats[0]) requests, \(stats[1]) bytes, advanced \(delta)s in 4s")
+        guard stats[0] <= 32, stats[1] <= 160 * 1024 * 1024 else {
+            throw MediaFailure("Split tracks triggered repeated range downloads")
+        }
+        guard delta > 6.8, splitError == nil else { throw MediaFailure(splitError ?? "Split playback stalled") }
+        // Sustain 2x past the 64s mark with a separate, contiguous AAC track.
+        let long = VideoPlayback()
+        var longError: String?
+        long.onFailure = { longError = $0 }
+        long.start(url: url + "apart", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)
+        let dual = long.player
+        let frames = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        guard let longItem = dual.currentItem else { throw MediaFailure("No item for frame sampling") }
+        longItem.add(frames)
+        for _ in 0..<240 {
+            if longError != nil || dual.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard longError == nil, dual.currentTime().seconds > 0 else {
+            throw MediaFailure(longError ?? "Separated AAC did not start")
+        }
+        dual.rate = 2
+        let beganLong = dual.currentTime().seconds
+        var prior = beganLong
+        var least = 10.0
+        var samplesWithVideo = 0
+        for sec in 1...72 {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            let stamp = dual.currentTime()
+            let t = stamp.seconds
+            if frames.hasNewPixelBuffer(forItemTime: stamp),
+               let frame = frames.copyPixelBuffer(forItemTime: stamp, itemTimeForDisplay: nil),
+               CVPixelBufferGetWidth(frame) == 640, CVPixelBufferGetHeight(frame) == 360 {
+                samplesWithVideo += 1
+            }
+            if sec > 1 {
+                least = min(least, t - prior)
+                if t - prior < 1.75 {
+                    let ranges = longItem.loadedTimeRanges.map { $0.timeRangeValue.end.seconds }
+                    log("LONG 2X low advance at \(sec)s: \(t - prior), rate \(dual.rate), buffered ends \(ranges)")
+                }
+            }
+            prior = t
+            if sec % 12 == 0 {
+                let ahead = longItem.loadedTimeRanges.map { $0.timeRangeValue.end.seconds - t }.max() ?? 0
+                log("LONG 2X \(sec)s: \(t)s, ahead \(ahead)s")
+            }
+            if longError != nil { break }
+        }
+        long.stop()
+        let (longData, _) = try await check.data(from: URL(string: "https://127.0.0.1:19847/apart-stats")!)
+        let totals = try JSONDecoder().decode([Int].self, from: longData)
+        log("LONG 2X RESULT: \(totals) minimum advance \(least)s frames \(samplesWithVideo)/72")
+        guard longError == nil, least > 0.5, prior - beganLong >= 139, samplesWithVideo >= 68,
+              totals.count == 3, totals[2] > 0, totals[2] <= totals[1], totals[1] - totals[2] < totals[1] / 4,
+              totals[1] >= 560 * 1024 * 1024, totals[1] < 1100 * 1024 * 1024 else {
+            throw MediaFailure(longError ?? "Long separated stream stalled or reread excessively")
+        }
+        log("LONG SEPARATED 2X PASS")
+        let changed = try MediaStream(url: URL(string: url + "changed")!, fileName: "test.mp4",
+                                     token: "sample-only", fingerprint: pin)
+        defer { changed.stop() }
+        do { _ = try await changed.asset.load(.tracks) } catch {}
+        guard changed.lastFailure?.contains("版本已变化") == true else {
+            throw MediaFailure("Modified stream was not rejected")
+        }
+        log("REJECT MODIFIED RANGE PASS")
         let cancelled = VideoPlayback()
         cancelled.onFailure = { _ in preconditionFailure("Closed player reported an error") }
         cancelled.start(url: url + "mp4", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)

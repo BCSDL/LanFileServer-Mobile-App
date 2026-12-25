@@ -16,6 +16,57 @@ import com.jetbrains.kmpapp.screens.playbackMessage
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+/** 用相同音视频码流对比分轨和交错布局。无界面、无音量，不申请解锁。 */
+internal fun Instrumentation.checkSeparatedTracks(pin: String): String {
+    check(targetContext.packageName == "com.jetbrains.kmpapp.queuecheck")
+    val report = StringBuilder()
+    for (variant in listOf("normal", "split")) {
+        val clip = PreviewContent(
+            fileName = "test.mp4", kind = PreviewKind.Video,
+            streamUrl = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2.$variant",
+            bearerToken = "sample-only", certificateFingerprint = pin,
+        )
+        val ready = CountDownLatch(1)
+        lateinit var player: ExoPlayer
+        var problem: String? = null
+        var stalls = 0
+        try {
+            runOnMainSync {
+                player = createStreamPlayer(targetContext, clip)
+                player.volume = 0f
+                player.addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying) ready.countDown()
+                    }
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (ready.count == 0L && state == Player.STATE_BUFFERING) stalls++
+                    }
+                    override fun onPlayerError(error: PlaybackException) {
+                        problem = playbackMessage(error)
+                        ready.countDown()
+                    }
+                })
+                player.prepare()
+                player.play()
+            }
+            check(ready.await(15, TimeUnit.SECONDS)) { "$variant startup timeout" }
+            var before = 0L
+            runOnMainSync {
+                before = player.currentPosition
+                player.setPlaybackSpeed(2f)
+            }
+            Thread.sleep(4000)
+            runOnMainSync {
+                report.append("$variant: ${player.currentPosition - before} ms/4000ms; stalls=$stalls; error=$problem\n")
+            }
+            check(problem == null) { report.toString() }
+        } finally {
+            runOnMainSync { player.release() }
+        }
+    }
+    return report.toString()
+}
+
 /** 仅访问 adb reverse 映射的临时 HTTPS 样片服务，不访问真实用户配对或下载。 */
 internal fun Instrumentation.checkMedia(pin: String): String {
     val videos = listOf("mp4", "mov", "3gp", "mkv", "webm", "avi")
@@ -80,6 +131,7 @@ internal fun Instrumentation.checkMedia(pin: String): String {
                 runOnMainSync {
                     player.pause()
                     seeking = true
+                    if (actual == "mp4") player.setPlaybackSpeed(2f)
                     player.seekTo(seekTime)
                     player.play()
                 }

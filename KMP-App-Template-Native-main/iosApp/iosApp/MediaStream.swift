@@ -6,11 +6,17 @@ import ImageIO
 import Security
 import UniformTypeIdentifiers
 
-/// First playback starts as soon as AVFoundation can decode, without changing later buffering policy.
+/// 首帧继续立即播放。在起播后限制正片预读跨度，避免 AVFoundation 远端探读挤掉另一轨。
 @MainActor
 final class VideoPlayback {
     static let speeds: [Float] = [0.5, 1, 1.25, 1.5, 2]
     let player = AVPlayer()
+    private let watchInterval: UInt64
+
+    init(watchInterval: UInt64 = 20_000_000_000) {
+        self.watchInterval = watchInterval
+    }
+
     var onFailure: ((String) -> Void)?
     private var stream: MediaStream?
     private var status: NSKeyValueObservation?
@@ -26,7 +32,7 @@ final class VideoPlayback {
         stop()
         do {
             guard let address = URL(string: url) else { throw MediaFailure("播放地址无效") }
-            let source = try MediaStream(url: address, fileName: fileName, token: token, fingerprint: fingerprint)
+            let source = try MediaStream(url: address, fileName: fileName, token: token, fingerprint: fingerprint, readAhead: true)
             stream = source
             let item = AVPlayerItem(asset: source.asset)
             preparing = true
@@ -77,17 +83,30 @@ final class VideoPlayback {
         timeout?.cancel()
         if resumeRate > 0 {
             player.playImmediately(atRate: resumeRate)
+            // 这是播放中的目标而非起播门槛。以 40 Mbps 计，12 秒约为 60 MB。
+            item.preferredForwardBufferDuration = 12
             if player.timeControlStatus == .waitingToPlayAtSpecifiedRate { watch(item) }
         }
     }
 
     private func watch(_ item: AVPlayerItem) {
         timeout?.cancel()
+        let initial = stream?.deliveredBytes
+        let delay = watchInterval
         timeout = Task { @MainActor [weak self, weak item] in
-            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
-            guard let self, let item, self.player.currentItem === item,
-                  self.preparing || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
-            self.fail(URLError(.timedOut))
+            var previous = initial
+            // 只在读取停滞时提前报超时；即使数据在流动，最长也不无限等待。
+            for interval in 1...3 {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                guard !Task.isCancelled, let self, let item, self.player.currentItem === item,
+                      self.preparing || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+                let progress = self.stream?.deliveredBytes
+                if progress == previous || interval == 3 {
+                    self.fail(URLError(.timedOut))
+                    return
+                }
+                previous = progress
+            }
         }
     }
 
@@ -179,6 +198,163 @@ struct MediaFailure: LocalizedError {
     }
 }
 
+/// 仅合并本次会话已读取的半开区间，供预读和重读调度使用，不保存内容。
+struct MediaByteRanges {
+    private var intervals: [Range<Int64>] = []
+
+    func contains(_ offset: Int64) -> Bool {
+        intervals.contains { $0.contains(offset) }
+    }
+
+    mutating func add(_ start: Int64, _ length: Int64) {
+        guard length > 0 else { return }
+        var lo = start, hi = start + length
+        let index = intervals.firstIndex { $0.upperBound >= lo } ?? intervals.count
+        while index < intervals.count, intervals[index].lowerBound <= hi {
+            let span = intervals.remove(at: index)
+            lo = min(lo, span.lowerBound)
+            hi = max(hi, span.upperBound)
+        }
+        intervals.insert(lo..<hi, at: index)
+    }
+}
+
+/// 按读头的前沿保护连续块。重复的开放尾请求会往回读几十 MiB，不能把前沿一起往回移。
+struct MediaReadPlan {
+    static let block: Int64 = 4 * 1024 * 1024
+    private(set) var heads: [Int64] = []
+    private(set) var revisiting = false
+    private var constrained = false
+    private let memory: UInt64
+
+    init(memory: UInt64 = ProcessInfo.processInfo.physicalMemory) {
+        self.memory = memory
+    }
+
+    var slots: Int {
+        guard !constrained else { return 8 }
+        guard revisiting else { return heads.count > 1 ? 16 : 8 }
+        // 上限包含未完成的预读块，冷启动和普通单向读取不预分配大缓存。
+        if memory < 3_000_000_000 { return 20 }
+        if memory < 4_000_000_000 { return 28 }
+        return 40
+    }
+
+    mutating func visit(_ start: Int64, refetch: Bool = false) {
+        if refetch { revisiting = true }
+        if heads.first == start { return }
+        let closest = heads.indices.min { abs(heads[$0] - start) < abs(heads[$1] - start) }
+        if let i = closest, abs(heads[i] - start) <= 20 * Self.block {
+            let previous = heads.remove(at: i)
+            heads.insert(max(previous, start), at: 0)
+        } else {
+            heads.insert(start, at: 0)
+            if heads.count > 2 { heads.removeLast() }
+        }
+    }
+
+    func protects(_ start: Int64) -> Bool {
+        let behind = Int64(max(1, slots / 2 - 2)) * Self.block
+        return heads.contains { start >= $0 - behind && start <= $0 + Self.block }
+    }
+
+    // 只给新发起的重复探测两轮取消机会。持续读取几十 MiB 时不能逐片等待定时器。
+    static func paceReplay(openEnded: Bool, repeated: Bool, advanced: Int64, remaining: Int64) -> Bool {
+        openEnded && repeated && advanced < 128 * 1024 && remaining > 1024 * 1024
+    }
+
+    mutating func reduceMemory() {
+        constrained = true
+    }
+}
+
+/// 单会话匿名文件，按完整块复用固定槽。仅在独立串行 I/O 队列上读写，绝不跨文件或跨重试。
+final class MediaScratch {
+    static let capacity = 64
+    private var file: FileHandle?
+    private var failed = false
+    private var slots: [Int64: UInt64] = [:]
+    private var order: [Int64] = []
+
+    static func permits(_ response: HTTPURLResponse, eligible: Bool) -> Bool {
+        eligible && response.statusCode == 206 &&
+            response.value(forHTTPHeaderField: "ETag")?.hasPrefix("\"") == true &&
+            response.value(forHTTPHeaderField: "X-LFS-Session-Cache") == "allow"
+    }
+
+    private func open() throws -> FileHandle {
+        if let file { return file }
+        let fs = FileManager.default
+        let dir = fs.temporaryDirectory
+        guard fs.fileExists(atPath: dir.path),
+              let free = try fs.attributesOfFileSystem(forPath: dir.path)[.systemFreeSize] as? NSNumber,
+              free.int64Value > 512 * 1024 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+        let url = dir.appendingPathComponent(UUID().uuidString)
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+        #if os(iOS)
+        attributes[.protectionKey] = FileProtectionType.complete
+        #endif
+        guard fs.createFile(atPath: url.path, contents: nil, attributes: attributes) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            let handle = try FileHandle(forUpdating: url)
+            // 先解链再写第一字节；进程意外退出也不留下可重新打开的媒体文件。
+            try fs.removeItem(at: url)
+            file = handle
+            return handle
+        } catch {
+            try? fs.removeItem(at: url)
+            throw error
+        }
+    }
+
+    func save(_ bytes: Data, at start: Int64) {
+        let block = Int(MediaReadPlan.block)
+        guard !failed, start >= 0, start % Int64(block) == 0,
+              bytes.count == block || bytes.count == 2 * block else { return }
+        do {
+            let handle = try open()
+            for offset in stride(from: 0, to: bytes.count, by: block) {
+                let key = start + Int64(offset)
+                guard slots[key] == nil else { continue }
+                let slot: UInt64
+                if order.count == Self.capacity {
+                    let oldest = order.removeFirst()
+                    guard let reuse = slots.removeValue(forKey: oldest) else { return }
+                    slot = reuse
+                } else {
+                    slot = UInt64(order.count * block)
+                }
+                try handle.seek(toOffset: slot)
+                let first = bytes.startIndex + offset
+                try handle.write(contentsOf: bytes[first..<(first + block)])
+                order.append(key)
+                slots[key] = slot
+            }
+        } catch { disable() }
+    }
+
+    func take(_ start: Int64) -> Data? {
+        guard let file, let slot = slots[start] else { return nil }
+        do {
+            try file.seek(toOffset: slot)
+            guard let bytes = try file.read(upToCount: Int(MediaReadPlan.block)),
+                  bytes.count == Int(MediaReadPlan.block) else { disable(); return nil }
+            order.removeAll { $0 == start }
+            order.append(start)
+            return bytes
+        } catch { disable(); return nil }
+    }
+
+    private func disable() {
+        failed = true
+        file = nil
+        order.removeAll()
+        slots.removeAll()
+    }
+}
+
 /// AVFoundation 只看到本地虚拟 URL。真正的网络请求固定到已配对的单个 HTTPS 文件。
 /// AVFoundation 读取与 URLSession 回调共用专有串行队列，避免解码或 UI 阻塞网络回调。
 final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate {
@@ -188,6 +364,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         let end: Int64?
         var received: Int64 = 0
         var expected: Int64 = 0
+        var retries = 0
 
         init(_ loading: AVAssetResourceLoadingRequest, start: Int64, end: Int64?) {
             self.loading = loading
@@ -200,22 +377,48 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private let request: URLRequest
     private let contentType: String
     private let security: PairedFileSession
-    private let queue = DispatchQueue(label: "com.bcsdl.lanfileserver.media")
+    private let queue = DispatchQueue(label: "com.bcsdl.lanfileserver.media", qos: .userInitiated)
     private var session: URLSession?
     private var reads: [URLSessionTask: Read] = [:]
     private var length: Int64?
     private var etag: String?
     private var failure: String?
+    private var delivered: Int64 = 0
+    private var receivedRanges = MediaByteRanges()
+    private var deliveredRanges = MediaByteRanges()
+    private var nextTurn: [ObjectIdentifier: TimeInterval] = [:]
+    var deliveredBytes: Int64 { queue.sync { delivered } }
+    // 仅保留当前播放会话的顺序区间，不写磁盘。每个请求只返回自己要求的字节。
+    private var windows: [Window] = []
+    private var pending: [AVAssetResourceLoadingRequest] = []
+    private final class Window {
+        let start: Int64
+        let limit: Int64
+        var bytes = Data()
+        var task: URLSessionDataTask?
+        var retries = 0
+        var retrying = false
+        var demanded = false
+        var consumed: Int64 = 0
+        var next: Int64 { start + Int64(bytes.count) }
+        init(start: Int64, limit: Int64) {
+            self.start = start
+            self.limit = limit
+            bytes.reserveCapacity(Int(limit - start))
+        }
+    }
     private var remaining: Int64?
     private var requestsLeft = 40
     var lastFailure: String? { queue.sync { failure } }
 
-    init(url: URL, fileName: String, token: String, fingerprint: String, coverOnly: Bool = false) throws {
+    init(url: URL, fileName: String, token: String, fingerprint: String, coverOnly: Bool = false, readAhead: Bool = false) throws {
         guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
               !token.isEmpty else { throw MediaFailure("无效的 HTTPS 播放地址或配对信息") }
         remaining = coverOnly ? 8 * 1024 * 1024 : nil
+        prefetchEnabled = readAhead && !coverOnly
         let ext = (fileName as NSString).pathExtension.lowercased()
-        let local = URL(string: "lanmedia://preview/item")!.appendingPathExtension(ext)
+        // 每次重试使用独立的虚拟资源，避免复用上一次已取消的读取。
+        let local = URL(string: "lanmedia://preview/")!.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
         asset = AVURLAsset(url: local)
         contentType = UTType(filenameExtension: ext)?.identifier ?? UTType.data.identifier
         var template = URLRequest(url: url)
@@ -227,19 +430,36 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = coverOnly ? 4 : 15
+        if !coverOnly { config.networkServiceType = .video }
+        if prefetchEnabled { config.httpMaximumConnectionsPerHost = 3 }
+        config.timeoutIntervalForRequest = coverOnly ? 4 : 8
         if coverOnly { config.timeoutIntervalForResource = 12 }
         let callbacks = OperationQueue()
         callbacks.maxConcurrentOperationCount = 1
+        callbacks.qualityOfService = coverOnly ? .utility : .userInitiated
         callbacks.underlyingQueue = queue
         session = URLSession(configuration: config, delegate: self, delegateQueue: callbacks)
+        if prefetchEnabled { watchMemory() }
         asset.resourceLoader.setDelegate(self, queue: queue)
     }
 
     func stop() {
+        asset.cancelLoading()
         asset.resourceLoader.setDelegate(nil, queue: nil)
         queue.async {
+            // 取消网络任务前，向 AVFoundation 结束仍由本读取器持有的请求。
+            let unfinished = self.pending + self.reads.values.map(\.loading)
+            for loading in unfinished where !loading.isCancelled && !loading.isFinished {
+                loading.finishLoading(with: URLError(.cancelled))
+            }
             self.reads.removeAll()
+            self.pending.removeAll()
+            self.nextTurn.removeAll()
+            self.scratchAllowed = false
+            self.scratch = nil
+            self.memoryPressure?.cancel()
+            self.memoryPressure = nil
+            self.windows.removeAll()
             self.session?.invalidateAndCancel()
             self.session = nil
         }
@@ -278,6 +498,13 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             end = data.requestsAllDataToEndOfResource ? nil : limit - 1
         } else { return false }
 
+        if remaining == nil, let length, etag != nil,
+           loading.contentInformationRequest == nil, loading.dataRequest != nil {
+            pending.append(loading)
+            pump(length)
+            return true
+        }
+
         // 封面探测可能要求从当前位置一直读到 EOF；在发起请求前限制网络字节数。
         if let budget = remaining {
             guard budget > 0, requestsLeft > 0, start <= Int64.max - budget else {
@@ -290,59 +517,375 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             requestsLeft -= 1
             end = upper
         }
-        var part = request
-        part.setValue("bytes=\(start)-\(end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
-        if let etag { part.setValue(etag, forHTTPHeaderField: "If-Range") }
-        let task = session.dataTask(with: part)
-        reads[task] = Read(loading, start: start, end: end)
-        task.resume()
+        startRead(Read(loading, start: start, end: end), session)
         return true
     }
 
+    private func startRead(_ read: Read, _ session: URLSession) {
+        var part = request
+        part.setValue("bytes=\(read.start)-\(read.end.map(String.init) ?? "")", forHTTPHeaderField: "Range")
+        if let etag { part.setValue(etag, forHTTPHeaderField: "If-Range") }
+        let task = session.dataTask(with: part)
+        // 正片优先于列表封面；不增加首帧等待或改变 AVPlayer 的倍速策略。
+        task.priority = remaining == nil ? URLSessionTask.highPriority : URLSessionTask.lowPriority
+        reads[task] = read
+        task.resume()
+    }
+
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loading: AVAssetResourceLoadingRequest) {
+        nextTurn.removeValue(forKey: ObjectIdentifier(loading))
+        pending.removeAll { $0 === loading }
+        if let length { pump(length) }
         guard let task = reads.first(where: { $0.value.loading === loading })?.key else { return }
         reads.removeValue(forKey: task)
         task.cancel()
     }
 
-    private func validate(_ response: HTTPURLResponse, read: Read) throws {
+    private var plan = MediaReadPlan()
+    private let scratchQueue = DispatchQueue(label: "com.bcsdl.lanfileserver.range-cache", qos: .userInitiated)
+    private var scratch: MediaScratch?
+    private var scratchAllowed = false
+    private var writesPending = 0
+    private var memoryPressure: DispatchSourceMemoryPressure?
+    private var prefetchEnabled = false
+    private var pumpQueued = false
+    private var replayQueued = false
+
+    // 命中大块预读时给 AVFoundation 留出取消旧读取、提交跳转的机会。
+    private func continueReading(_ total: Int64) {
+        guard !pumpQueued else { return }
+        pumpQueued = true
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pumpQueued = false
+            if !self.pending.isEmpty { self.pump(total) }
+        }
+    }
+
+    private func continueReplay(_ total: Int64) {
+        guard !replayQueued else { return }
+        replayQueued = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in
+            guard let self else { return }
+            self.replayQueued = false
+            if !self.pending.isEmpty { self.pump(total) }
+        }
+    }
+
+    // 仅提前读失败时退回按需拉取，不要让尚未播放到的网络波动打断当前帧。
+    private func dropUnusedPrefetch(_ window: Window) -> Bool {
+        guard prefetchEnabled, !pending.contains(where: { loading in
+            guard let data = loading.dataRequest else { return false }
+            let offset = max(data.currentOffset, data.requestedOffset)
+            return window.start <= offset && offset < window.limit
+        }) else { return false }
+        prefetchEnabled = false
+        windows.removeAll { $0 === window }
+        return true
+    }
+
+    private func watchMemory() {
+        let monitor = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        monitor.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.plan.reduceMemory()
+            self.trim(to: self.plan.slots, keeping: self.demandedWindows(), speculative: false)
+        }
+        memoryPressure = monitor
+        monitor.resume()
+    }
+
+    // 先保护所有仍在消费的请求，再处理本轮最新请求，避免两个读头互相取消网络任务。
+    private func demandedWindows() -> Set<ObjectIdentifier> {
+        var ids = Set<ObjectIdentifier>()
+        for loading in pending {
+            guard let data = loading.dataRequest else { continue }
+            let cursor = max(data.currentOffset, data.requestedOffset)
+            if let hit = windows.first(where: { $0.start <= cursor && cursor < $0.limit }) {
+                ids.insert(ObjectIdentifier(hit))
+            }
+        }
+        return ids
+    }
+
+    private var usedSlots: Int {
+        windows.count + (windows.contains { $0.limit - $0.start > MediaReadPlan.block } ? 1 : 0)
+    }
+
+    @discardableResult
+    private func trim(to slots: Int, keeping: Set<ObjectIdentifier>, speculative: Bool) -> Bool {
+        while usedSlots > slots {
+            let free = windows.indices.filter { !keeping.contains(ObjectIdentifier(windows[$0])) }
+            let cold = free.filter { !plan.protects(windows[$0].start) }
+            let complete: (Int) -> Bool = { self.windows[$0].next == self.windows[$0].limit }
+            let preferred = cold.first(where: complete)
+            // 推测性请求不能替换在途数据、当前读头或其回读区。
+            let victim = preferred ?? (speculative ? nil : (free.first(where: complete) ?? cold.first ?? free.first))
+            guard let index = victim else { return false }
+            let evicted = windows.remove(at: index)
+            spill(evicted)
+            evicted.task?.cancel()
+        }
+        return true
+    }
+
+    private func window(at offset: Int64, total: Int64, keeping: Set<ObjectIdentifier>,
+                        prefetch: Bool = false) -> Window? {
+        if let index = windows.firstIndex(where: { $0.start <= offset && offset < $0.limit }) {
+            // 还在路上的字节也属于这个窗口，不能因为播放器请求了稍后的位置而重发。
+            if prefetch { return windows[index] }
+            let window = windows.remove(at: index)
+            if !window.demanded { window.task?.priority = URLSessionTask.highPriority }
+            window.demanded = true
+            plan.visit(window.start)
+            windows.append(window)
+            return window
+        }
+        let block = MediaReadPlan.block
+        let aligned = offset - offset % block
+        if prefetch && receivedRanges.contains(offset) { return nil }
+        if !prefetch { plan.visit(aligned, refetch: receivedRanges.contains(offset)) }
+        let start = prefetchEnabled ? aligned : offset
+        let slots = prefetchEnabled ? plan.slots : 3
+        let first = prefetchEnabled && start == 0 && !receivedRanges.contains(0)
+        guard trim(to: slots - (first ? 2 : 1), keeping: keeping, speculative: prefetch) else { return nil }
+        let nextStart = windows.map(\.start).filter { $0 > offset }.min() ?? total
+        let prior = windows.lazy.filter { $0.limit <= offset }.map(\.limit).max() ?? 0
+        let base = max(start, prior)
+        let size = first ? 2 * block : block
+        let window = Window(start: base, limit: base + min(nextStart - base, size))
+        window.demanded = !prefetch
+        windows.append(window)
+        if !prefetch, receivedRanges.contains(offset), let scratch, window.limit - base == block {
+            restore(window, from: scratch, total: total)
+        } else {
+            fetch(window)
+        }
+        return window
+    }
+
+    // 普通顺序播放不落盘。只保留回读后淘汰的完整数据；写队列繁忙时放弃本次缓存。
+    private func spill(_ window: Window) {
+        guard scratchAllowed, plan.revisiting, writesPending < 2,
+              window.demanded, window.next == window.limit else { return }
+        if scratch == nil { scratch = MediaScratch() }
+        guard let scratch else { return }
+        writesPending += 1
+        let bytes = window.bytes, start = window.start
+        scratchQueue.async { [weak self, weak scratch] in
+            scratch?.save(bytes, at: start)
+            self?.queue.async { [weak self] in self?.writesPending -= 1 }
+        }
+    }
+
+    private func restore(_ window: Window, from cache: MediaScratch, total: Int64) {
+        let start = window.start
+        scratchQueue.async { [weak self, weak cache, weak window] in
+            let bytes = cache?.take(start)
+            self?.queue.async { [weak self, weak cache, weak window] in
+                guard let self, let window, self.windows.contains(where: { $0 === window }) else { return }
+                guard let cache, cache === self.scratch, let bytes else {
+                    self.fetch(window)
+                    return
+                }
+                window.bytes = bytes
+                self.pump(total)
+            }
+        }
+    }
+
+    private func pump(_ total: Int64) {
+        pending.removeAll { $0.isCancelled || $0.isFinished }
+        if !nextTurn.isEmpty {
+            nextTurn = nextTurn.filter { key, _ in pending.contains { ObjectIdentifier($0) == key } }
+        }
+        var needed = demandedWindows()
+        for loading in pending.reversed() {
+            guard let data = loading.dataRequest else { continue }
+            let end = data.requestsAllDataToEndOfResource ? total :
+                min(total, data.requestedOffset + Int64(data.requestedLength))
+            var cursor = max(data.currentOffset, data.requestedOffset)
+            let key = ObjectIdentifier(loading)
+            if let deadline = nextTurn[key], ProcessInfo.processInfo.systemUptime < deadline {
+                if let hit = windows.first(where: { $0.start <= cursor && cursor < $0.limit }) {
+                    needed.insert(ObjectIdentifier(hit))
+                }
+                continueReplay(total)
+                continue
+            }
+            // 仅给重复的开放尾读取留出取消窗口，不延迟首次和指定长度的请求。
+            let initial = cursor
+            let repeatOffset = deliveredRanges.contains(cursor)
+            let pace = MediaReadPlan.paceReplay(openEnded: data.requestsAllDataToEndOfResource,
+                                               repeated: repeatOffset, advanced: cursor - data.requestedOffset,
+                                               remaining: end - cursor)
+            var budget: Int64 = pace ? 64 * 1024 : 192 * 1024
+            while cursor < end {
+                if budget == 0 || loading.isCancelled || loading.isFinished { break }
+                guard let hit = window(at: cursor, total: total, keeping: needed) else { break }
+                if cursor >= hit.next {
+                    needed.insert(ObjectIdentifier(hit))
+                    break
+                }
+                let count = min(budget, min(end, hit.next) - cursor)
+                budget -= count
+                let offset = Int(cursor - hit.start)
+                let indices = offset..<(offset + Int(count))
+                // 已完整接收的块不再追加数据，可以直接交付切片。
+                if hit.next == hit.limit {
+                    data.respond(with: hit.bytes[indices])
+                } else {
+                    data.respond(with: hit.bytes.subdata(in: indices))
+                }
+                deliveredRanges.add(cursor, count)
+                if !repeatOffset { hit.consumed += count }
+                delivered &+= count
+                cursor += count
+            }
+            if cursor == end {
+                nextTurn.removeValue(forKey: key)
+                if !loading.isCancelled && !loading.isFinished { loading.finishLoading() }
+            } else if cursor > initial && !loading.isCancelled && !loading.isFinished {
+                if pace {
+                    nextTurn[key] = ProcessInfo.processInfo.systemUptime + 0.0009
+                    continueReplay(total)
+                } else if budget == 0 {
+                    continueReading(total)
+                }
+            }
+        }
+        pending.removeAll { $0.isCancelled || $0.isFinished }
+        guard prefetchEnabled else { return }
+
+        // 两个独立前沿各预读一块。不能把同一轨上隔一块的两次回读当成两条轨。
+        let active = plan.heads.compactMap { head in
+            windows.first { $0.start == head && $0.demanded && $0.consumed >= 256 * 1024 && $0.limit < total }
+        }
+        for hit in active { needed.insert(ObjectIdentifier(hit)) }
+        let starts = active.map(\.limit)
+        for hit in windows where starts.contains(hit.start) { needed.insert(ObjectIdentifier(hit)) }
+        for next in starts {
+            if let ahead = window(at: next, total: total, keeping: needed, prefetch: true) {
+                needed.insert(ObjectIdentifier(ahead))
+            }
+        }
+    }
+
+    private func fetch(_ window: Window) {
+        guard let session, let etag, windows.contains(where: { $0 === window }) else { return }
+        var part = request
+        part.setValue("bytes=\(window.next)-\(window.limit - 1)", forHTTPHeaderField: "Range")
+        part.setValue(etag, forHTTPHeaderField: "If-Range")
+        let task = session.dataTask(with: part)
+        task.priority = window.demanded ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
+        window.retrying = false
+        window.task = task
+        task.resume()
+    }
+
+    private func retry(_ window: Window, after delay: Double) -> Bool {
+        guard window.retries < 2, delay <= 3, delay >= 0.1 else { return false }
+        window.retries += 1
+        window.task = nil
+        window.retrying = true
+        queue.asyncAfter(deadline: .now() + delay) { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.fetch(window)
+        }
+        return true
+    }
+
+    private func abortWindows(_ error: Error) {
+        scratch = nil
+        scratchAllowed = false
+        failure = MediaFailure.describe(error)
+        for window in windows { window.task?.cancel() }
+        windows.removeAll()
+        let requests = pending
+        pending.removeAll()
+        for loading in requests where !loading.isCancelled && !loading.isFinished {
+            loading.finishLoading(with: error)
+        }
+    }
+
+    private func validate(_ response: HTTPURLResponse, start: Int64, end: Int64?) throws -> (Int64, Int64) {
         switch response.statusCode {
         case 206: break
         case 401: throw MediaFailure("配对已失效，请重新配对")
         case 403: throw MediaFailure("没有此文件的读取权限")
         case 400, 404, 416: throw MediaFailure("文件或共享路径已变化，请刷新目录")
-        case 429: throw MediaFailure("当前传输任务较多，请稍后重试")
+        case 429:
+            let frequency = response.value(forHTTPHeaderField: "X-LFS-Limit") == "frequency"
+            throw MediaFailure(frequency ? "分段读取过于频繁，请稍后重试" : "当前传输任务较多，请稍后重试")
         case 200: throw MediaFailure("文件已变化或服务器未按分段响应，请刷新目录")
         default: throw MediaFailure("媒体读取失败（HTTP \(response.statusCode)）")
         }
         let parts = response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/")
         let tag = response.value(forHTTPHeaderField: "ETag")
-        guard let parts, parts.count == 2, let total = Int64(parts[1]), total > read.start,
+        guard let parts, parts.count == 2, let total = Int64(parts[1]), total > start,
               length == nil || total == length, etag == nil || tag == etag else {
             throw MediaFailure("文件长度或版本已变化，请刷新目录")
         }
-        let last = min(read.end ?? (total - 1), total - 1)
-        guard parts[0] == "bytes \(read.start)-\(last)" else {
+        let last = min(end ?? (total - 1), total - 1)
+        guard parts[0] == "bytes \(start)-\(last)" else {
             throw MediaFailure("服务器返回了不匹配的媒体范围")
         }
-        read.expected = last - read.start + 1
+        // 缺少声明、权限变化或不支持版本校验时，不得从磁盘继续拼接本会话。
+        scratchAllowed = MediaScratch.permits(response, eligible: length == nil ? prefetchEnabled : scratchAllowed)
+        if !scratchAllowed { scratch = nil }
         length = total
         etag = tag
-        if let info = read.loading.contentInformationRequest {
-            info.contentType = contentType
-            info.contentLength = total
-            info.isByteRangeAccessSupported = true
-        }
+        return (total, last - start + 1)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let read = reads[dataTask], let http = response as? HTTPURLResponse else {
+        guard let http = response as? HTTPURLResponse else { return completionHandler(.cancel) }
+        guard reads[dataTask] != nil || windows.contains(where: { $0.task === dataTask }) else {
+            return completionHandler(.cancel)
+        }
+        if let window = windows.first(where: { $0.task === dataTask }) {
+            if http.statusCode == 429, dropUnusedPrefetch(window) {
+                completionHandler(.cancel)
+                return
+            }
+            if http.statusCode == 429, retry(window, after: Double(http.value(forHTTPHeaderField: "Retry-After") ?? "1") ?? 1) {
+                completionHandler(.cancel)
+                return
+            }
+            do {
+                _ = try validate(http, start: window.next, end: window.limit - 1)
+                completionHandler(.allow)
+            } catch {
+                completionHandler(.cancel)
+                abortWindows(error)
+            }
+            return
+        }
+        guard let read = reads[dataTask] else {
             completionHandler(.cancel)
             return
         }
+        if http.statusCode == 429, remaining == nil, read.retries < 2,
+           let wait = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "1"), (0.1...3).contains(wait) {
+            reads.removeValue(forKey: dataTask)
+            completionHandler(.cancel)
+            read.retries += 1
+            queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self, let session = self.session, !read.loading.isCancelled,
+                      !read.loading.isFinished else { return }
+                self.startRead(read, session)
+            }
+            return
+        }
         do {
-            try validate(http, read: read)
+            let (total, expected) = try validate(http, start: read.start, end: read.end)
+            read.expected = expected
+            if let info = read.loading.contentInformationRequest {
+                info.contentType = contentType
+                info.contentLength = total
+                info.isByteRangeAccessSupported = true
+            }
             completionHandler(.allow)
         } catch {
             finish(dataTask, error: error)
@@ -351,6 +894,15 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if let window = windows.first(where: { $0.task === dataTask }), let length {
+            guard data.count <= window.limit - window.next else {
+                return abortWindows(MediaFailure("媒体数据超出请求范围"))
+            }
+            receivedRanges.add(window.next, Int64(data.count))
+            window.bytes.append(data)
+            pump(length)
+            return
+        }
         guard let read = reads[dataTask], !read.loading.isCancelled else { return }
         guard data.count <= read.expected - read.received else {
             finish(dataTask, error: MediaFailure("媒体数据超出请求范围"))
@@ -358,10 +910,23 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             return
         }
         read.received += Int64(data.count)
+        delivered &+= Int64(data.count)
         if read.loading.contentInformationRequest == nil { read.loading.dataRequest?.respond(with: data) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let window = windows.first(where: { $0.task === task }) {
+            window.task = nil
+            if window.next < window.limit {
+                if dropUnusedPrefetch(window) { return }
+                let cause = error ?? URLError(.networkConnectionLost)
+                if let network = cause as? URLError,
+                   [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains(network.code),
+                   retry(window, after: 0.15) { return }
+                abortWindows(cause)
+            } else if let length { pump(length) }
+            return
+        }
         finish(task, error: error)
     }
 

@@ -32,7 +32,7 @@ internal class RotationCheck {
         }
     }
 
-    fun run(runner: Instrumentation): String {
+    fun run(runner: Instrumentation, checkLock: Boolean = false): String {
         fun <T> ui(block: () -> T): T {
             val task = FutureTask { block() }
             runner.runOnMainSync(task)
@@ -51,6 +51,26 @@ internal class RotationCheck {
             await("playback") { session().player?.isPlaying == true }
             val model = ui { session() }
             val player = ui { checkNotNull(model.player) }
+            var speedReport = ""
+            if (ui { player.duration >= 19000 }) {
+                var stalls = 0
+                ui {
+                    player.addListener(object : Player.Listener {
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            if (playbackState == Player.STATE_BUFFERING) stalls++
+                        }
+                    })
+                }
+                for (speed in listOf(1f, 2f)) {
+                    val before = ui { player.setPlaybackSpeed(speed); player.currentPosition }
+                    Thread.sleep(4000)
+                    val progress = ui { player.currentPosition - before }
+                    speedReport += "${speed}x ${progress}ms/4000ms; "
+                    check(progress > speed * 3600) { "Slow playback: $speedReport" }
+                }
+                speedReport += ui { "rebuffer=$stalls; " }
+                check(ui { stalls } == 0) { speedReport }
+            }
             var frames = 0
             ui {
                 player.addListener(object : Player.Listener {
@@ -95,10 +115,65 @@ internal class RotationCheck {
                 }
             }
             val playing = rotate(false)
+            if (checkLock) {
+                fun clickVisible(label: String) {
+                    val deadline = SystemClock.elapsedRealtime() + 4500
+                    while (SystemClock.elapsedRealtime() < deadline) {
+                        val root = runner.uiAutomation.rootInActiveWindow
+                        if (root?.packageName == runner.targetContext.packageName) {
+                            // Compose 文本可能是带样式的 CharSequence，且按文本查询不一定遍历虚拟节点。
+                            fun descendants(item: android.view.accessibility.AccessibilityNodeInfo): Sequence<android.view.accessibility.AccessibilityNodeInfo> = sequence {
+                                yield(item)
+                                for (index in 0 until item.childCount) item.getChild(index)?.let { yieldAll(descendants(it)) }
+                            }
+                            val node = descendants(root).firstOrNull {
+                                it.isVisibleToUser && (it.text?.toString() == label || it.contentDescription?.toString() == label)
+                            }
+                            if (node != null) {
+                                val bounds = android.graphics.Rect()
+                                node.getBoundsInScreen(bounds)
+                                val metrics = current.resources.displayMetrics
+                                check(bounds.top >= 0 && bounds.bottom <= metrics.heightPixels &&
+                                    bounds.width() > 0 && bounds.height() > 0) { "Clipped control $label $bounds" }
+                                var target: android.view.accessibility.AccessibilityNodeInfo? = node
+                                while (target != null && !target.isClickable) target = target.parent
+                                if (target?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true) return
+                            }
+                        }
+                        Thread.sleep(80)
+                    }
+                    error("Missing visible playback control: $label")
+                }
+                check(ui { current.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE })
+                ui { player.pause() }
+                clickVisible("选择播放倍速")
+                clickVisible("2×")
+                await("speed applied") { player.playbackParameters.speed == 2f }
+                ui {
+                    player.setPlaybackSpeed(1.5f)
+                    check(!model.allowLockedPlayback)
+                    player.play()
+                    model.allowLockedPlayback = true
+                    model.screenLocked()
+                    check(player.playWhenReady)
+                    model.allowLockedPlayback = false
+                }
+                speedReport += "landscape 2x visible and selected; lock opt-in preserves play; "
+            }
             val paused = rotate(true)
+            if (checkLock) {
+                ui { player.seekTo(1000); player.play() }
+                await("playing before lock") { player.isPlaying }
+                runner.uiAutomation.executeShellCommand("input keyevent KEYCODE_SLEEP").use {
+                    android.os.ParcelFileDescriptor.AutoCloseInputStream(it).use { input -> input.readBytes() }
+                }
+                await("lock pause") { !player.playWhenReady }
+                check(!runner.targetContext.getSystemService(android.os.PowerManager::class.java).isInteractive)
+                speedReport += "screen-off paused; "
+            }
             ui { current.finish() }
             await("release") { model.player == null }
-            return "PASS: $playing; $paused; released"
+            return "PASS: $speedReport$playing; $paused; released"
         } finally {
             ui { if (!current.isFinishing) current.finish() }
         }

@@ -32,8 +32,20 @@ if (!(Test-Path -LiteralPath $ipa) -or !(Test-Path -LiteralPath $checksum)) {
     if ($LASTEXITCODE) { throw "下载失败，如产物已过期，请重新运行真机构建。" }
 }
 $expected = (Get-Content -LiteralPath $checksum -TotalCount 1) -split '\s+'
+# 使用 Windows PowerShell 5.1 自带的 .NET，避免依赖 Get-FileHash 的模块加载路径。
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $stream = [System.IO.File]::OpenRead($ipa)
+    try {
+        $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "")
+    } finally {
+        $stream.Dispose()
+    }
+} finally {
+    $sha.Dispose()
+}
 if ($expected[0] -notmatch '^[a-fA-F0-9]{64}$' -or $expected[1] -cne "$name.ipa" -or
-    (Get-FileHash -LiteralPath $ipa -Algorithm SHA256).Hash -ne $expected[0]) {
+    $actual -ne $expected[0]) {
     throw "IPA 校验失败，请勿安装。请检查下载目录：$dir"
 }
 Write-Host "SHA-256 校验通过。将以下未签名真机包拖入 Sidelight："

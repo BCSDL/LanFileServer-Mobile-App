@@ -29,7 +29,12 @@ internal fun createStreamPlayer(context: Context, preview: PreviewContent, prefe
         .setDefaultRequestProperties(mapOf("Authorization" to "Bearer ${preview.bearerToken}"))
     // ADTS 裸 AAC 没有 MP4 的时间索引，允许按平均码率近似定位。
     val extractors = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
-    val media = ProgressiveMediaSource.Factory(source, extractors).createMediaSource(MediaItem.fromUri(preview.streamUrl))
+    val factory = ProgressiveMediaSource.Factory(source, extractors)
+    if (preview.kind == com.jetbrains.kmpapp.data.PreviewKind.Video) {
+        // 大码率视频减少跨线程重新请求装载的次数；不提高首帧或拖动后的起播门槛。
+        factory.setContinueLoadingCheckIntervalBytes(4 * 1024 * 1024)
+    }
+    val media = factory.createMediaSource(MediaItem.fromUri(preview.streamUrl))
     val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
         .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
     if (preferSoftware) {

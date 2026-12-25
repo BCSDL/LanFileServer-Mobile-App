@@ -113,6 +113,7 @@ struct ListView: View {
     @State private var showingScanner = false
     @State private var scannedCode: String?
     @State private var showingFileImporter = false
+    @State private var uploadOrigin: LanClientUiState?
     @State private var pendingDeleteItems: [FileItem] = []
     @State private var pendingRenameItem: FileItem?
     @State private var renameText = ""
@@ -158,6 +159,10 @@ struct ListView: View {
                 .padding()
             } files: {
                 VStack(alignment: .leading, spacing: 14) {
+                    if state.retryUploadCount > 0 {
+                        Button("重试失败的上传（\(state.retryUploadCount)）", action: viewModel.retryUploads)
+                            .disabled(state.isLoading)
+                    }
                     BrowserPanel(
                         state: state,
                         loadThumbnail: { item in try? await viewModel.rowThumbnail(item: item) },
@@ -175,7 +180,7 @@ struct ListView: View {
                             guard let server = state.selectedServer else { return }
                             prepareBatchExport(files: state.selectedFiles, server: server)
                         },
-                        onUpload: { showingFileImporter = true },
+                        onUpload: { uploadOrigin = state; showingFileImporter = true },
                         onDeleteSelected: { pendingDeleteItems = state.selectedItems },
                         onRename: { item in
                             pendingRenameItem = item
@@ -204,8 +209,16 @@ struct ListView: View {
                 .padding()
             }
             .environmentObject(covers)
-            .onChange(of: state.selectedServer) { _ in covers.reset() }
-            .onChange(of: state.breadcrumbs) { _ in covers.reset() }
+            .onChange(of: state.selectedServer) { _ in
+                covers.reset()
+                pendingDeleteItems = []
+                pendingRenameItem = nil
+            }
+            .onChange(of: state.breadcrumbs) { _ in
+                covers.reset()
+                pendingDeleteItems = []
+                pendingRenameItem = nil
+            }
             .onChange(of: state.files) { files in covers.retainVisible(files) }
             .navigationTitle("LanFileServer")
             .navigationBarTitleDisplayMode(.inline)
@@ -249,7 +262,13 @@ struct ListView: View {
                 allowsMultipleSelection: true
             ) { result in
                 do {
+                    defer { uploadOrigin = nil }
                     let urls = try result.get()
+                    guard let origin = uploadOrigin, origin.selectedServer == viewModel.state.selectedServer,
+                          origin.breadcrumbs == viewModel.state.breadcrumbs, !viewModel.state.isLoading else {
+                        viewModel.reportError(message: "上传目录已变化或正在刷新，请重新选择")
+                        return
+                    }
                     let uploadDirectory = FileManager.default.temporaryDirectory
                         .appendingPathComponent("LanFileServerUploads", isDirectory: true)
                     try? FileManager.default.removeItem(at: uploadDirectory)
@@ -1985,7 +2004,7 @@ private func formatBytes(_ size: Int64) -> String {
 }
 
 private func fileKey(_ item: FileItem) -> String {
-    [item.rootId, item.path, item.name, item.type].joined(separator: "|")
+    [item.rootId, item.path, item.name, item.type, item.etag].joined(separator: "|")
 }
 
 private func securityBody(baseUrl: String, fingerprint: String) -> String {

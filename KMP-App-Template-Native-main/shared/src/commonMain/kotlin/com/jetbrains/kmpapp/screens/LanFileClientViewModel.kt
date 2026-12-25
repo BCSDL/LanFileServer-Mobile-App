@@ -23,6 +23,8 @@ import com.jetbrains.kmpapp.data.UpdateSettings
 import com.jetbrains.kmpapp.data.KeyValueStore
 import com.jetbrains.kmpapp.data.lanTransports
 import kotlinx.serialization.json.Json
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
 import kotlin.time.Clock
 import com.jetbrains.kmpapp.data.fileKey
 import com.jetbrains.kmpapp.data.manualDigits
@@ -33,6 +35,8 @@ import com.rickclephas.kmp.observableviewmodel.MutableStateFlow
 import com.rickclephas.kmp.observableviewmodel.ViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
@@ -50,7 +54,10 @@ import kotlinx.serialization.json.jsonPrimitive
 class LanFileClientViewModel(
     private val repository: LanClientRepository,
 ) : ViewModel() {
-    private val actionScope = CoroutineScope(SupervisorJob())
+    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var listingGeneration = 0L
+    private var activeActions = 0
+    private var previewGeneration = 0L
     // SwiftUI 的 @StateViewModel 依赖此作用域接收状态变更，包括扫码后的表单回填。
     private val preferences = KeyValueStore()
     private val savedUpdates = runCatching {
@@ -66,6 +73,7 @@ class LanFileClientViewModel(
     private var updateJob: Job? = null
     private var pairEventsJob: Job? = null
     private var serverEventsJob: Job? = null
+    private var refreshJob: Job? = null
     private var downloadWorkerJob: Job? = null
     private var downloadTaskSeed = 0
 
@@ -111,7 +119,7 @@ class LanFileClientViewModel(
         val start = current.copy(lastCheck = now)
         persistUpdates(start)
         _state.update { it.copy(checkingUpdates = true) }
-        updateJob = actionScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+        updateJob = actionScope.launch(Dispatchers.Main) {
             try {
                 val result = lanTransports(Json)(start.channel.ifEmpty { "https://api.github.com" }, null).use { client -> start.fetch(client) }
                 currentCoroutineContext().ensureActive()
@@ -149,18 +157,7 @@ class LanFileClientViewModel(
     fun updateSortKey(sortKey: FileSortKey) {
         val snapshot = _state.value
         val nextDirection = if (snapshot.sortKey == sortKey) snapshot.sortDirection.flipped() else SortDirection.Asc
-        repository.saveSort(sortKey, nextDirection)
-        _state.update {
-            it.copy(
-                sortKey = sortKey,
-                sortDirection = nextDirection,
-                filePage = 1,
-                selectedFileKeys = emptySet(),
-                message = "",
-                error = null,
-            )
-        }
-        loadCurrentFolder()
+        changeListing(snapshot.copy(sortKey = sortKey, sortDirection = nextDirection))
     }
 
     fun sortByName() = updateSortKey(FileSortKey.Name)
@@ -173,18 +170,7 @@ class LanFileClientViewModel(
 
     fun toggleSortDirection() {
         val snapshot = _state.value
-        val nextDirection = snapshot.sortDirection.flipped()
-        repository.saveSort(snapshot.sortKey, nextDirection)
-        _state.update {
-            it.copy(
-                sortDirection = nextDirection,
-                filePage = 1,
-                selectedFileKeys = emptySet(),
-                message = "",
-                error = null,
-            )
-        }
-        loadCurrentFolder()
+        changeListing(snapshot.copy(sortDirection = snapshot.sortDirection.flipped()))
     }
 
     fun applyPairingPayload(text: String) {
@@ -200,7 +186,7 @@ class LanFileClientViewModel(
         _state.update { it.copy(error = message) }
     }
 
-    fun checkServer() = launchAction {
+    fun checkServer() = launchAction(origin = null) {
         val snapshot = _state.value
         val baseUrl = repository.pairingEndpoint(snapshot)
         if (snapshot.scannedTicket == null && snapshot.pairCode.manualDigits() != null) {
@@ -220,7 +206,7 @@ class LanFileClientViewModel(
         restartPairEvents()
     }
 
-    fun requestPairing() = launchAction {
+    fun requestPairing() = launchAction(origin = null) {
         val snapshot = _state.value
         val pairCode = LanConnectionPolicy.normalizedPairCode(snapshot.pairCode)
         require(LanConnectionPolicy.isValidPairCode(pairCode)) { "请输入配对码或公网安全码" }
@@ -250,7 +236,7 @@ class LanFileClientViewModel(
         restartPairEvents()
     }
 
-    fun refreshPairingStatus() = launchAction {
+    fun refreshPairingStatus() = launchAction(origin = null) {
         refreshPairingStatusNow(showMessages = true)
     }
 
@@ -268,34 +254,14 @@ class LanFileClientViewModel(
                 error = null,
             )
         }
+        discardUploads()
         restartServerEvents()
         loadFiles(server, null, "/", autoOpen = true)
     }
 
-    fun removeServer(serverId: String) = launchAction {
-        val servers = repository.removeServer(serverId)
-        val selected = servers.firstOrNull()
-        _state.update {
-            it.copy(
-                servers = servers,
-                selectedServerId = selected?.serverId,
-                files = emptyList(),
-                filePage = 1, pageCount = 1, totalFiles = 0,
-                breadcrumbs = rootBreadcrumbs(),
-                selectedFileKeys = emptySet(),
-                previewableFileKeys = emptySet(),
-                preview = null,
-                message = "已移除服务器",
-                error = null,
-            )
-        }
-        if (selected != null) {
-            restartServerEvents()
-            loadFilesNow(selected, null, "/", showEmptyMessage = true, autoOpen = true)
-        } else {
-            serverEventsJob?.cancel()
-            serverEventsJob = null
-        }
+    fun removeServer(serverId: String) {
+        val server = _state.value.servers.firstOrNull { it.serverId == serverId } ?: return
+        detachServer(server, "已移除服务器", manual = true)
     }
 
     fun loadCurrentFolder() {
@@ -307,12 +273,26 @@ class LanFileClientViewModel(
 
     fun updatePageSize(size: Int) {
         if (size !in pageSizes || size == _state.value.pageSize) return
-        preferences.putString("lan.pageSize", size.toString())
-        _state.update { state ->
-            val trail = state.breadcrumbs.map { it.copy(parentPage = 1) }
-            state.copy(pageSize = size).enteringFolder(trail)
+        changeListing(_state.value.copy(pageSize = size))
+    }
+
+    private fun changeListing(query: LanClientUiState) {
+        val snapshot = _state.value
+        val server = snapshot.selectedServer
+        if (server == null) {
+            saveListing(query)
+            _state.value = query
+            return
         }
-        loadCurrentFolder()
+        val dir = snapshot.breadcrumbs.last()
+        launchAction {
+            loadFilesNow(server, dir.rootId, dir.path, true, snapshot = snapshot, requestedPage = 1, query = query)
+        }
+    }
+
+    private fun saveListing(query: LanClientUiState) {
+        repository.saveSort(query.sortKey, query.sortDirection)
+        preferences.putString("lan.pageSize", query.pageSize.toString())
     }
 
     fun goToPage(page: Int) {
@@ -328,7 +308,8 @@ class LanFileClientViewModel(
     }
 
     fun openFolder(item: FileItem) {
-        if (!item.isFolder) return
+        if (!item.isFolder || item !in _state.value.files) return
+        discardUploads()
         val server = _state.value.selectedServer ?: return
         _state.update {
             it.enteringFolder(it.breadcrumbs + Breadcrumb(
@@ -350,6 +331,7 @@ class LanFileClientViewModel(
         if (index !in snapshot.breadcrumbs.indices) return
         if (index == snapshot.breadcrumbs.lastIndex) return loadCurrentFolder()
         val server = snapshot.selectedServer ?: return
+        discardUploads()
         val target = snapshot.breadcrumbs[index]
         _state.update { it.parentFolder(index) }
         loadFiles(server, target.rootId, target.path)
@@ -380,19 +362,59 @@ class LanFileClientViewModel(
         _state.update { it.copy(selectedFileKeys = emptySet(), error = null) }
     }
 
+    private var pendingUploads = emptyList<UploadFile>()
+    private var uploading = false
+
+    private fun cleanUpload(file: UploadFile) {
+        runCatching { SystemFileSystem.delete(Path(file.localPath), mustExist = false) }
+    }
+
+    private fun discardUploads() {
+        pendingUploads.forEach(::cleanUpload)
+        pendingUploads = emptyList()
+        _state.update { it.copy(retryUploadCount = 0) }
+    }
+
+    fun retryUploads() {
+        if (pendingUploads.isNotEmpty() && !uploading) uploadFiles(pendingUploads)
+    }
+
     fun uploadFiles(files: List<UploadFile>) = launchAction {
         val snapshot = _state.value
         val server = snapshot.selectedServer ?: error("请先选择服务器")
-        val current = snapshot.breadcrumbs.lastOrNull() ?: error("请先进入共享文件夹")
+        val current = snapshot.breadcrumbs.last()
         val rootId = current.rootId ?: error("请先进入一个共享文件夹再上传")
-        require(files.isNotEmpty()) { "请选择要上传的文件" }
-        val response = repository.uploadFiles(server, rootId, current.path, files)
-        loadFilesNow(server, rootId, current.path, showEmptyMessage = false)
-        _state.update {
-            it.copy(
-                message = response.message.ifBlank { "已上传 ${files.size} 个文件" },
-                error = null,
-            )
+        require(files.isNotEmpty() && !uploading) { "请选择文件或等待上传完成" }
+        uploading = true
+        if (files !== pendingUploads) discardUploads()
+        pendingUploads = emptyList()
+        _state.update { it.copy(retryUploadCount = 0) }
+        val failures = mutableListOf<UploadFile>()
+        val reasons = mutableListOf<String>()
+        var finished = 0
+        try {
+            for (file in files) {
+                if (!_state.value.ownsSession(server)) break
+                try {
+                    repository.uploadFiles(server, rootId, current.path, listOf(file))
+                    cleanUpload(file)
+                } catch (e: Exception) {
+                    if (e is CancellationException || (e is LanApiException && e.isAuthorizationFailure)) throw e
+                    failures.add(file)
+                    reasons.add(file.name + "：" + (e.message ?: "上传失败").take(120))
+                }
+                finished++
+            }
+            if (_state.value.selectedServer != server || _state.value.breadcrumbs != snapshot.breadcrumbs) return@launchAction
+            pendingUploads = failures
+            val summary = "上传成功 ${finished - failures.size}，失败 ${failures.size}"
+            _state.update { it.copy(retryUploadCount = failures.size,
+                message = (listOf(summary) + reasons).joinToString("\n"), error = null) }
+            if (_state.value.sameListing(snapshot)) loadFilesNow(server, rootId, current.path, false)
+        } finally {
+            uploading = false
+            files.drop(finished).forEach(::cleanUpload)
+            if (pendingUploads !== failures) failures.forEach(::cleanUpload)
         }
     }
 
@@ -402,12 +424,19 @@ class LanFileClientViewModel(
         val current = snapshot.breadcrumbs.lastOrNull() ?: error("当前目录无效")
         require(items.isNotEmpty()) { "请选择要删除的文件或文件夹" }
         require(items.none { it.path == "/" }) { "不能删除共享根目录" }
+        val visible = snapshot.files.toHashSet()
+        require(items.all { it in visible && it.etag.isNotBlank() }) { "文件列表已变化，请刷新后重新选择" }
         val response = repository.deleteFiles(server, items)
+        if (!_state.value.sameListing(snapshot)) return@launchAction
+        val failed = response.results.filter { it.status == "failed" }.map { it.rootId to it.path }.toSet()
+        val retry = items.filter { (it.rootId to it.path) in failed }.map { it.fileKey() }.toSet()
+        _state.update { it.copy(selectedFileKeys = retry) }
         loadFilesNow(server, current.rootId, current.path, showEmptyMessage = false)
+        if (!_state.value.sameListing(snapshot)) return@launchAction
+        val details = response.results.filter { it.status != "ok" }.map { it.path + "：" + it.message }
         _state.update {
             it.copy(
-                selectedFileKeys = emptySet(),
-                message = response.message.ifBlank { "已删除 ${items.size} 项" },
+                message = (listOf(response.message.ifBlank { "已删除 ${items.size} 项" }) + details).joinToString("\n"),
                 error = null,
             )
         }
@@ -422,9 +451,12 @@ class LanFileClientViewModel(
         val server = snapshot.selectedServer ?: error("请先选择服务器")
         val current = snapshot.breadcrumbs.lastOrNull() ?: error("当前目录无效")
         require(item.path != "/") { "不能重命名共享根目录" }
+        require(item in snapshot.files && item.etag.isNotBlank()) { "文件列表已变化，请刷新后重新选择" }
         val target = item.renameTarget(newName)
         val response = repository.renameFile(server, item, target)
+        if (!_state.value.sameListing(snapshot)) return@launchAction
         loadFilesNow(server, current.rootId, current.path, showEmptyMessage = false)
+        if (!_state.value.sameListing(snapshot)) return@launchAction
         _state.update {
             it.copy(
                 selectedFileKeys = emptySet(),
@@ -462,16 +494,12 @@ class LanFileClientViewModel(
             val server = snapshot.selectedServer ?: error("请先选择服务器")
             val selected = snapshot.selectedFiles
             require(selected.isNotEmpty()) { "请选择要下载的文件" }
-            enqueueDownloadTask(
-                DownloadTask(
-                    id = nextDownloadTaskId(),
-                    serverId = server.serverId,
-                    title = if (selected.size == 1) selected.first().name else "批量下载 ${selected.size} 个文件",
-                    items = selected,
-                    kind = DownloadTaskKind.Files,
-                    totalItems = selected.size,
-                )
-            )
+            // 一项一条任务，失败不会挡住后续文件，重试不会再次保存成功项。
+            val tasks = selected.map { item ->
+                DownloadTask(nextDownloadTaskId(), server.serverId, item.name, listOf(item), DownloadTaskKind.Files)
+            }
+            _state.update { it.copy(downloadQueue = it.downloadQueue + tasks, message = "已加入下载队列：${tasks.size} 项") }
+            startDownloadWorker()
             _state.update { it.copy(selectedFileKeys = it.selectedFileKeys - selected.map { item -> item.fileKey() }.toSet()) }
         }
     }
@@ -621,9 +649,10 @@ class LanFileClientViewModel(
 
     fun previewFile(item: FileItem) = launchAction(showLoading = false) {
         val server = _state.value.selectedServer ?: error("请先选择服务器")
-        val preview = repository.preview(server, item)
+        val request = ++previewGeneration
+        val preview = withContext(Dispatchers.Default) { repository.preview(server, item) }
         _state.update {
-            if (it.selectedServer != server || item !in it.files) return@update it
+            if (request != previewGeneration || it.selectedServer != server || item !in it.files) return@update it
             it.copy(
                 preview = preview,
                 message = "",
@@ -633,6 +662,7 @@ class LanFileClientViewModel(
     }
 
     fun closePreview() {
+        previewGeneration++
         _state.update { it.copy(preview = null) }
     }
 
@@ -672,9 +702,12 @@ class LanFileClientViewModel(
     }
 
     private suspend fun runDownloadTask(task: DownloadTask) {
+        val server = _state.value.servers.firstOrNull { it.serverId == task.serverId }
+        if (server == null) {
+            updateDownloadTask(task.id) { it.copy(status = DownloadTaskStatus.Failed, message = "服务器已不存在，请重新配对") }
+            return
+        }
         try {
-            val server = _state.value.servers.firstOrNull { it.serverId == task.serverId }
-                ?: error("服务器已不存在，请重新配对")
             updateDownloadTask(task.id) {
                 it.copy(
                     status = DownloadTaskStatus.Running,
@@ -691,49 +724,25 @@ class LanFileClientViewModel(
             throw e
         } catch (e: LanApiException) {
             if (e.isAuthorizationFailure) {
-                handleAuthorizationFailure("服务器已撤销或禁用此客户端，请重新配对")
+                detachServer(server, "服务器已撤销或禁用此客户端，请重新配对")
             } else {
                 updateDownloadTask(task.id) {
                     it.copy(status = DownloadTaskStatus.Failed, message = e.message ?: "下载失败")
                 }
-                _state.update { it.copy(error = e.message ?: "下载失败") }
+                if (_state.value.selectedServer == server) _state.update { it.copy(error = e.message ?: "下载失败") }
             }
         } catch (e: Exception) {
             val message = e.message ?: "下载失败"
             updateDownloadTask(task.id) {
                 it.copy(status = DownloadTaskStatus.Failed, message = message)
             }
-            _state.update { it.copy(error = message) }
+            if (_state.value.selectedServer == server) _state.update { it.copy(error = message) }
         }
     }
 
     private suspend fun runFileDownloadTask(server: PairedServer, task: DownloadTask) {
-        var lastDownloaded: DownloadedFile? = null
-        task.items.forEachIndexed { index, item ->
-            if (index < task.completedItems) return@forEachIndexed
-            updateDownloadTask(task.id) {
-                it.copy(completedItems = index, message = "正在下载 ${item.name}")
-            }
-            val downloaded = repository.download(server, item, downloadDirectory)
-            lastDownloaded = downloaded
-            if (task.items.size > 1) {
-                val entry = downloaded.toHistoryItem("已下载 ${downloaded.fileName}")
-                _state.update { it.copy(downloadHistory = (listOf(entry) + it.downloadHistory).take(MaxDownloadHistory)) }
-            }
-            updateDownloadTask(task.id) {
-                it.copy(
-                    completedItems = index + 1,
-                )
-            }
-        }
-
-        val last = lastDownloaded ?: error("没有下载任何文件")
-        val summary = if (task.items.size == 1) {
-            "已下载 ${last.fileName}"
-        } else {
-            "已下载 ${task.items.size} 个文件"
-        }
-        completeDownloadTask(task, last, summary)
+        val downloaded = repository.download(server, task.items.single(), downloadDirectory)
+        if (_state.value.ownsSession(server)) completeDownloadTask(task, downloaded, "已下载 ${downloaded.fileName}")
     }
 
     private suspend fun runZipDownloadTask(server: PairedServer, task: DownloadTask) {
@@ -742,7 +751,7 @@ class LanFileClientViewModel(
         }
         val downloaded = repository.downloadZip(server, task.items, downloadDirectory)
         val summary = "已下载 ZIP：${downloaded.fileName}"
-        completeDownloadTask(task, downloaded, summary)
+        if (_state.value.ownsSession(server)) completeDownloadTask(task, downloaded, summary)
     }
 
     private fun completeDownloadTask(task: DownloadTask, downloaded: DownloadedFile, summary: String) {
@@ -768,8 +777,8 @@ class LanFileClientViewModel(
                 lastDownloadedPath = downloaded.localPath,
                 lastDownloadedUri = downloaded.contentUri,
                 lastDownloadedRevision = downloaded.localRevision,
-                message = summary,
-                error = null,
+                message = if (state.selectedServerId == task.serverId) summary else state.message,
+                error = if (state.selectedServerId == task.serverId) null else state.error,
             )
         }
     }
@@ -846,7 +855,8 @@ class LanFileClientViewModel(
             }
             pairEventsJob = null
             restartServerEvents()
-            loadFilesNow(selected, null, "/", showEmptyMessage = true, autoOpen = true)
+            discardUploads()
+            loadFiles(selected, null, "/", autoOpen = true)
             return
         }
 
@@ -886,40 +896,33 @@ class LanFileClientViewModel(
         autoOpen: Boolean = false,
         snapshot: LanClientUiState = _state.value,
         requestedPage: Int = snapshot.filePage,
+        query: LanClientUiState = snapshot,
     ) {
-        val result = repository.listPage(server, rootId, path, snapshot, requestedPage)
-        val singleRoot = result.items.singleOrNull()
-        // 仅首次连接可直达唯一共享目录，显式返回和轮询必须停留在根列表。
-        if (autoOpen && rootId == null && result.total == 1 && singleRoot?.isSharedRootShortcut() == true) {
-            val rootFiles = repository.listPage(server, singleRoot.rootId, singleRoot.path, snapshot, 1)
-            applyFileList(
-                server = server,
-                snapshot = snapshot,
-                result = rootFiles,
-                breadcrumbs = rootBreadcrumbs() + Breadcrumb(
-                    singleRoot.name,
-                    singleRoot.rootId,
-                    singleRoot.path,
-                    singleRoot.permission,
-                    singleRoot.rights,
-                ),
-                showEmptyMessage = showEmptyMessage,
-            )
-            return
+        if (snapshot.selectedServer != server || !_state.value.sameListing(snapshot)) return
+        val generation = ++listingGeneration
+        fun current() = generation == listingGeneration && _state.value.sameListing(snapshot)
+        try {
+            var result = repository.listPage(server, rootId, path, query, requestedPage)
+            if (!current()) return
+            val root = result.items.singleOrNull()
+            var trail = if (rootId == null && path == "/") rootBreadcrumbs() else null
+            if (autoOpen && rootId == null && result.total == 1 && root?.isSharedRootShortcut() == true) {
+                result = repository.listPage(server, root.rootId, root.path, query, 1)
+                if (!current()) return
+                trail = rootBreadcrumbs() + Breadcrumb(root.name, root.rootId, root.path, root.permission, root.rights)
+            }
+            if (query !== snapshot) saveListing(query)
+            applyFileList(snapshot, query, result, trail, showEmptyMessage)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (current() || (e is LanApiException && e.isAuthorizationFailure)) throw e
         }
-
-        applyFileList(
-            server = server,
-            snapshot = snapshot,
-            result = result,
-            breadcrumbs = if (rootId == null && path == "/") rootBreadcrumbs() else null,
-            showEmptyMessage = showEmptyMessage,
-        )
     }
 
     private fun applyFileList(
-        server: PairedServer,
         snapshot: LanClientUiState,
+        query: LanClientUiState,
         result: FilePage,
         breadcrumbs: List<Breadcrumb>?,
         showEmptyMessage: Boolean,
@@ -928,20 +931,21 @@ class LanFileClientViewModel(
         val fileKeys = files.map { it.fileKey() }.toSet()
         val previewableKeys = files.filter { repository.canPreview(it) }.map { it.fileKey() }.toSet()
         _state.update { current ->
-            if (current.selectedServer != server || current.breadcrumbs != snapshot.breadcrumbs ||
-                current.filePage != snapshot.filePage || current.pageSize != snapshot.pageSize ||
-                current.sortKey != snapshot.sortKey || current.sortDirection != snapshot.sortDirection) return@update current
+            if (!current.sameListing(snapshot)) return@update current
+            val changed = query !== snapshot
             current.copy(
+                pageSize = query.pageSize, sortKey = query.sortKey, sortDirection = query.sortDirection,
                 files = files,
                 filePage = result.page,
                 pageCount = result.totalPages,
                 totalFiles = result.total,
-                breadcrumbs = breadcrumbs ?: current.breadcrumbs.map { crumb ->
+                breadcrumbs = breadcrumbs ?: current.breadcrumbs.map { previous ->
+                    val crumb = if (changed) previous.copy(parentPage = 1) else previous
                     val entry = files.firstOrNull()
                     if (entry == null || crumb.rootId != entry.rootId) crumb
                     else crumb.copy(permission = entry.permission.ifBlank { crumb.permission }, rights = entry.rights)
                 },
-                selectedFileKeys = if (current.filePage == result.page) current.selectedFileKeys.intersect(fileKeys) else emptySet(),
+                selectedFileKeys = if (!changed && current.filePage == result.page) current.selectedFileKeys.intersect(fileKeys) else emptySet(),
                 previewableFileKeys = previewableKeys,
                 preview = current.preview?.takeIf { preview ->
                     files.any { it.rootId == preview.rootId && it.path == preview.path && it in current.files }
@@ -994,6 +998,7 @@ class LanFileClientViewModel(
     }
 
     private fun restartServerEvents() {
+        refreshJob?.cancel()
         serverEventsJob?.cancel()
         val server = _state.value.selectedServer ?: return
         repository.forgetCapabilities(server)
@@ -1002,14 +1007,18 @@ class LanFileClientViewModel(
             while (true) {
                 try {
                     repository.listenServerEvents(server) { event ->
-                        handleServerEvent(event)
+                        withContext(Dispatchers.Main.immediate) {
+                            if (_state.value.selectedServerId == server.serverId && _state.value.ownsSession(server)) {
+                                handleServerEvent(server, event)
+                            }
+                        }
                     }
                     return@launch
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: LanApiException) {
                     if (e.isAuthorizationFailure) {
-                        handleAuthorizationFailure("服务器授权已失效，请重新配对")
+                        detachServer(server, "服务器授权已失效，请重新配对")
                         return@launch
                     }
                     delay(EventReconnectMs)
@@ -1020,19 +1029,30 @@ class LanFileClientViewModel(
         }
     }
 
-    private suspend fun handleServerEvent(event: ServerEvent) {
+    private suspend fun handleServerEvent(server: PairedServer, event: ServerEvent) {
         if (event.type == "device.updated") {
             _state.value.selectedServer?.let(repository::forgetCapabilities)
         }
         if (event.type == "clients.changed") {
-            handleClientChangedEvent(event)
+            val client = event.data["clientId"]?.jsonPrimitive?.contentOrNull
+            if (client != null && client != _state.value.clientId) return
+            handleClientChangedEvent(server, event)
+            if (!_state.value.ownsSession(server)) return
             _state.update { it.copy(preview = null) }
         }
         if (event.type == "roots.changed") {
             handleRootChangedEvent(event)
         }
         if (event.shouldRefreshFiles()) {
-            refreshCurrentFolderFromEvent()
+            refreshJob?.cancel()
+            refreshJob = actionScope.launch {
+                // 连续变更合并刷新，不阻塞撤销授权事件。
+                delay(100)
+                while (_state.value.isLoading) delay(100)
+                if (_state.value.selectedServerId == server.serverId && _state.value.ownsSession(server)) {
+                    refreshCurrentFolderFromEvent()
+                }
+            }
         }
     }
 
@@ -1045,6 +1065,7 @@ class LanFileClientViewModel(
         if (!currentUsesRoot) return
 
         if (action == "removed") {
+            discardUploads()
             _state.update {
                 it.copy(
                     breadcrumbs = rootBreadcrumbs(),
@@ -1085,14 +1106,11 @@ class LanFileClientViewModel(
         }
     }
 
-    private fun handleClientChangedEvent(event: ServerEvent) {
-        val eventClientId = event.data["clientId"]?.jsonPrimitive?.contentOrNull
-        if (eventClientId != null && eventClientId != _state.value.clientId) return
-
+    private fun handleClientChangedEvent(server: PairedServer, event: ServerEvent) {
         val action = event.data["action"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val enabled = event.data["enabled"]?.jsonPrimitive?.booleanOrNull
         if (action == "removed" || enabled == false) {
-            handleAuthorizationFailure("服务器已撤销或禁用此客户端，请重新配对")
+            detachServer(server, "服务器已撤销或禁用此客户端，请重新配对")
             return
         }
 
@@ -1121,9 +1139,12 @@ class LanFileClientViewModel(
             throw e
         } catch (e: LanApiException) {
             if (e.isAuthorizationFailure) {
-                handleAuthorizationFailure("服务器授权已失效，请重新配对")
+                detachServer(server, "服务器授权已失效，请重新配对")
             } else if (e.isPermissionDenied) {
-                loadFilesNow(server, rootId = null, path = "/", showEmptyMessage = false, requestedPage = 1)
+                discardUploads()
+                _state.update { it.enteringFolder(rootBreadcrumbs()) }
+                loadFiles(server, null, "/")
+                if (_state.value.selectedServer != server || _state.value.breadcrumbs.size != 1) return
                 _state.update {
                     it.copy(
                         message = "服务器已更新目录授权，已返回可访问目录",
@@ -1148,7 +1169,7 @@ class LanFileClientViewModel(
     private suspend fun pollCurrentFolder() {
         val snapshot = _state.value
         val server = snapshot.selectedServer ?: return
-        if (snapshot.isLoading) return
+        if (snapshot.isLoading || snapshot.isSyncing) return
         val current = snapshot.breadcrumbs.lastOrNull() ?: Breadcrumb("共享目录", null, "/")
         _state.update { it.copy(isSyncing = true) }
         try {
@@ -1157,7 +1178,7 @@ class LanFileClientViewModel(
             throw e
         } catch (e: LanApiException) {
             if (e.isAuthorizationFailure) {
-                handleAuthorizationFailure("服务器授权已失效，请重新配对")
+                detachServer(server, "服务器授权已失效，请重新配对")
             }
         } catch (_: Exception) {
             // Keep background polling quiet; explicit refresh still reports errors.
@@ -1168,10 +1189,13 @@ class LanFileClientViewModel(
 
     private fun launchAction(
         showLoading: Boolean = true,
+        origin: PairedServer? = _state.value.selectedServer,
         block: suspend () -> Unit,
     ) {
         actionScope.launch {
+            val start = _state.value
             if (showLoading) {
+                activeActions++
                 _state.update { it.copy(isLoading = true, error = null) }
             } else {
                 _state.update { it.copy(error = null) }
@@ -1180,18 +1204,16 @@ class LanFileClientViewModel(
                 block()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: LanApiException) {
-                if (e.isAuthorizationFailure) {
-                    handleAuthorizationFailure("服务器授权已失效，请重新配对")
-                } else if (e.isPermissionDenied) {
-                    _state.update { it.copy(error = "当前客户端或共享目录没有执行此操作的权限") }
-                } else {
-                    _state.update { it.copy(error = e.message ?: "操作失败") }
-                }
             } catch (e: Exception) {
-                _state.update { it.copy(error = e.message ?: "操作失败") }
+                if (origin != null && e is LanApiException && e.isAuthorizationFailure) {
+                    detachServer(origin, "服务器授权已失效，请重新配对")
+                } else if (origin == null || _state.value.sameListing(start)) {
+                    val reason = if (e is LanApiException && e.isPermissionDenied)
+                        "当前客户端或共享目录没有执行此操作的权限" else e.message ?: "操作失败"
+                    _state.update { it.copy(error = reason) }
+                }
             } finally {
-                if (showLoading) {
+                if (showLoading && --activeActions == 0) {
                     _state.update { it.copy(isLoading = false) }
                 }
             }
@@ -1221,36 +1243,18 @@ class LanFileClientViewModel(
         }
     }
 
-    private fun handleAuthorizationFailure(message: String) {
-        val selectedServerId = _state.value.selectedServerId
-        val servers = if (selectedServerId == null) {
-            _state.value.servers
-        } else {
-            repository.removeServer(selectedServerId)
-        }
-        serverEventsJob?.cancel()
-        serverEventsJob = null
-        _state.update { state ->
-            state.copy(
-                servers = servers,
-                selectedServerId = servers.firstOrNull()?.serverId,
-                files = emptyList(),
-                filePage = 1, pageCount = 1, totalFiles = 0,
-                breadcrumbs = rootBreadcrumbs(),
-                preview = null,
-                previewableFileKeys = emptySet(),
-                selectedFileKeys = emptySet(),
-                downloadQueue = state.downloadQueue.map { task ->
-                    if (task.status == DownloadTaskStatus.Running || task.status == DownloadTaskStatus.Queued) {
-                        task.copy(status = DownloadTaskStatus.Failed, message = message)
-                    } else {
-                        task
-                    }
-                },
-                message = "",
-                error = message,
-            )
-        }
+    private fun detachServer(server: PairedServer, message: String, manual: Boolean = false) {
+        val before = _state.value
+        if (!before.ownsSession(server)) return
+        repository.removeServer(server.serverId)
+        repository.forgetCapabilities(server)
+        val next = before.withoutSession(server, message)
+        val selected = before.selectedServerId == server.serverId
+        _state.value = if (selected && manual) next.copy(error = null, message = message) else next
+        if (!selected) return
+        discardUploads()
+        restartServerEvents()
+        next.selectedServer?.let { loadFiles(it, null, "/", autoOpen = true) }
     }
 
     private fun permissionLabel(permission: String): String {
