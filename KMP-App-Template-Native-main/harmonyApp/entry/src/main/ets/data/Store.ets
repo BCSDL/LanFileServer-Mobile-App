@@ -46,6 +46,22 @@ async function write(alias: string, value: string): Promise<void> {
   }
 }
 
+export class UpdateOptions {
+  enabled: boolean = false;
+  channel: string = '';
+  last: number = 0;
+  skipped: string = '';
+}
+
+export async function updateOptions(): Promise<UpdateOptions> {
+  const value = await read('lanfile.updates');
+  return value ? JSON.parse(value) as UpdateOptions : new UpdateOptions();
+}
+
+export async function saveOptions(value: UpdateOptions): Promise<void> {
+  await write('lanfile.updates', JSON.stringify(value));
+}
+
 /** 不读取硬件标识；同一次安装对同一台服务器保留客户端身份。 */
 export async function clientId(): Promise<string> {
   let id = await read('lanfile.client');

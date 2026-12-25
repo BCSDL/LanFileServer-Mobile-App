@@ -131,6 +131,7 @@ struct ListView: View {
                         state: state,
                         onThemeChange: { viewModel.updateThemeMode(mode: $0) }
                     )
+                    VersionPanel(state: state, viewModel: viewModel)
                     locationPanel
                     PairingPanel(
                         state: state,
@@ -458,6 +459,51 @@ private extension ThemeMode {
         if self == .light { return .light }
         if self == .dark { return .dark }
         return nil
+    }
+}
+
+private struct VersionPanel: View {
+    let state: LanClientUiState
+    let viewModel: LanFileClientViewModel
+    @State private var channel = ""
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        let settings = state.updates
+        SectionCard(title: "版本更新 · " + settings.current) {
+            if settings.available, let page = URL(string: settings.page) {
+                Text("可更新至 " + settings.latest + " · " + (page.host ?? ""))
+                    .font(.subheadline)
+                HStack {
+                    Link("查看发布页", destination: page)
+                    Spacer()
+                    Button("跳过此版") { viewModel.skipUpdate() }.disabled(state.checkingUpdates)
+                }
+            }
+            DisclosureGroup("更新设置") {
+                Toggle("每天自动检查", isOn: Binding(get: { settings.enabled }, set: {
+                    viewModel.saveUpdates(enabled: $0, channel: settings.channel)
+                }))
+                TextField("HTTPS 清单，留空使用官方 GitHub", text: $channel)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .keyboardType(.URL).textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("保存渠道") {
+                        channel = channel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        viewModel.saveUpdates(enabled: settings.enabled, channel: channel)
+                    }.disabled(channel == settings.channel)
+                    Spacer()
+                    Button(state.checkingUpdates ? "正在检查" : "立即检查") {
+                        viewModel.checkUpdates(manual: true)
+                    }.disabled(state.checkingUpdates || channel != settings.channel)
+                }
+                if !state.updateMessage.isEmpty { Text(state.updateMessage).font(.caption) }
+            }
+        }
+        .onAppear { channel = settings.channel }
+        .onChange(of: phase) { value in
+            if value == .active { viewModel.checkUpdates(manual: false) }
+        }
     }
 }
 

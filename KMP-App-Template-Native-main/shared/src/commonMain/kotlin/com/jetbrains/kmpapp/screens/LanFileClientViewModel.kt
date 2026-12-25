@@ -18,6 +18,11 @@ import com.jetbrains.kmpapp.data.ServerEvent
 import com.jetbrains.kmpapp.data.SortDirection
 import com.jetbrains.kmpapp.data.ThemeMode
 import com.jetbrains.kmpapp.data.UploadFile
+import com.jetbrains.kmpapp.data.UpdateSettings
+import com.jetbrains.kmpapp.data.KeyValueStore
+import com.jetbrains.kmpapp.data.lanTransports
+import kotlinx.serialization.json.Json
+import kotlin.time.Clock
 import com.jetbrains.kmpapp.data.fileKey
 import com.jetbrains.kmpapp.data.manualDigits
 import com.jetbrains.kmpapp.data.withScannedPairing
@@ -30,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -45,9 +51,14 @@ class LanFileClientViewModel(
 ) : ViewModel() {
     private val actionScope = CoroutineScope(SupervisorJob())
     // SwiftUI 的 @StateViewModel 依赖此作用域接收状态变更，包括扫码后的表单回填。
-    private val _state = MutableStateFlow(viewModelScope, repository.initialState())
+    private val preferences = KeyValueStore()
+    private val savedUpdates = runCatching {
+        Json.decodeFromString<UpdateSettings>(preferences.getString("lan.updates") ?: "{}")
+    }.getOrDefault(UpdateSettings()).let { if (it.enabled) it else it.copy(latest = "", page = "") }
+    private val _state = MutableStateFlow(viewModelScope, repository.initialState().copy(updates = savedUpdates))
     private val thumbnailSlots = Semaphore(3)
     private val largeImageSlot = Semaphore(1)
+    private var updateJob: Job? = null
     private var pairEventsJob: Job? = null
     private var serverEventsJob: Job? = null
     private var downloadWorkerJob: Job? = null
@@ -62,6 +73,51 @@ class LanFileClientViewModel(
             restartServerEvents()
         }
         startAutoRefresh()
+        checkUpdates(false)
+    }
+
+    private fun persistUpdates(value: UpdateSettings, message: String = "") {
+        preferences.putString("lan.updates", Json.encodeToString(value))
+        _state.update { it.copy(updates = value, updateMessage = message, checkingUpdates = false) }
+    }
+
+    fun saveUpdates(enabled: Boolean, channel: String) {
+        val current = _state.value.updates
+        val next = try {
+            current.withChannel(channel).copy(enabled = enabled)
+        } catch (e: IllegalArgumentException) {
+            _state.update { it.copy(updateMessage = e.message.orEmpty()) }
+            return
+        }
+        updateJob?.cancel()
+        persistUpdates(if (!enabled) next.copy(latest = "", page = "") else next, "已保存")
+        if (enabled) checkUpdates(false)
+    }
+
+    fun skipUpdate() {
+        val value = _state.value.updates
+        if (value.available) persistUpdates(value.copy(skipped = value.latest), "已跳过此版本")
+    }
+
+    fun checkUpdates(manual: Boolean) {
+        val now = Clock.System.now().toEpochMilliseconds()
+        val current = _state.value.updates
+        if (_state.value.checkingUpdates || (!manual && !current.due(now))) return
+        val start = current.copy(lastCheck = now)
+        persistUpdates(start)
+        _state.update { it.copy(checkingUpdates = true) }
+        updateJob = actionScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+            try {
+                val result = lanTransports(Json)(start.channel.ifEmpty { "https://api.github.com" }, null).use { client -> start.fetch(client) }
+                currentCoroutineContext().ensureActive()
+                val next = if (manual) result.copy(skipped = "") else result
+                persistUpdates(next, if (next.available) "发现新版本" else if (next.skipped == next.latest) "已跳过此版本" else "已是最新版本")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (_state.value.updates == start) persistUpdates(start, "更新源暂不可用，文件访问不受影响")
+            }
+        }
     }
 
     fun updateManualHost(value: String) {

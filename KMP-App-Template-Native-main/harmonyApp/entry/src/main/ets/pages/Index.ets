@@ -1,9 +1,9 @@
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { common } from '@kit.AbilityKit';
-import { Server, restoreServer, rememberServer, forgetServer } from '../data/Store';
+import { UpdateOptions, updateOptions, saveOptions, Server, restoreServer, rememberServer, forgetServer } from '../data/Store';
 import { image } from '@kit.ImageKit';
 import { window } from '@kit.ArkUI';
-import { Ticket, FileItem, ClientError, scanTicket, submit, poll, listFiles, previewText, previewImage, saveFile } from '../data/Client';
+import { VERSION, Release, updateOrigin, checkRelease, Ticket, FileItem, ClientError, scanTicket, submit, poll, listFiles, previewText, previewImage, saveFile } from '../data/Client';
 
 interface Folder {
   item: FileItem;
@@ -52,7 +52,80 @@ struct Index {
   private scroller: Scroller = new Scroller();
   private listVisible: boolean = false;
 
+  @State private updates: UpdateOptions = new UpdateOptions();
+  @State private expanded: boolean = false;
+  @State private channel: string = '';
+  @State private checking: boolean = false;
+  @State private ready: boolean = false;
+  @State private release: Release | undefined = undefined;
+  @State private updateMessage: string = '';
+
+  private async loadOptions(): Promise<void> {
+    try {
+      this.updates = await updateOptions();
+      this.channel = this.updates.channel;
+      this.ready = true;
+      await this.check(false);
+    } catch {
+      this.updateMessage = '读取更新设置失败';
+    }
+  }
+
+  private async configure(enabled: boolean, channel: string, skip: string): Promise<void> {
+    const next = new UpdateOptions();
+    if (channel) {
+      try {
+        updateOrigin(channel);
+      } catch {
+        this.updateMessage = '请输入有效的 HTTPS 清单地址';
+        return;
+      }
+    }
+    next.enabled = enabled;
+    next.channel = channel;
+    next.skipped = skip;
+    next.last = channel === this.updates.channel ? this.updates.last : 0;
+    this.checking = true;
+    try {
+      await saveOptions(next);
+      this.updates = next;
+      this.channel = channel;
+      this.release = undefined;
+      this.updateMessage = skip ? '已跳过此版' : '已保存';
+    } catch {
+      this.updateMessage = '保存更新设置失败';
+      return;
+    } finally {
+      this.checking = false;
+    }
+    await this.check(false);
+  }
+
+  private async check(manual: boolean): Promise<void> {
+    const age = Date.now() - this.updates.last;
+    if (!this.ready || this.checking || (!manual && (!this.updates.enabled || (age >= 0 && age < 86400000)))) {
+      return;
+    }
+    this.checking = true;
+    try {
+      this.updates.last = Date.now();
+      await saveOptions(this.updates);
+      const result = await checkRelease(this.updates.channel);
+      this.release = result && (manual || result.version !== this.updates.skipped) ? result : undefined;
+      this.updateMessage = result ? (this.release ? '发现新版本' : '已跳过此版') : '已是最新版本';
+    } catch {
+      this.updateMessage = '更新源暂不可用';
+    } finally {
+      this.checking = false;
+    }
+  }
+
+  onPageShow(): void {
+    this.check(false);
+  }
+
   aboutToAppear(): void {
+    this.loadOptions();
     this.run(async () => {
       this.server = await restoreServer();
       if (this.server) {
@@ -397,6 +470,34 @@ struct Index {
     Column() {
       if (this.serverName) {
         this.header()
+      }
+      if (!this.current) {
+        Button(this.release ? '可更新至 ' + this.release.version : '版本更新 · ' + VERSION)
+          .backgroundColor(Color.Transparent).fontColor('#319987').onClick(() => this.expanded = !this.expanded)
+        if (this.expanded) {
+          Column({ space: 6 }) {
+            Row({ space: 10 }) {
+              Text('每天自动检查')
+              Toggle({ type: ToggleType.Switch, isOn: this.updates.enabled })
+                .onChange((value: boolean) => this.configure(value, this.updates.channel, this.updates.skipped))
+            }
+            TextInput({ text: this.channel, placeholder: 'HTTPS 清单，留空使用官方渠道' })
+              .onChange((value: string) => this.channel = value)
+            Row({ space: 8 }) {
+              Button('保存渠道').enabled(this.channel !== this.updates.channel)
+                .onClick(() => this.configure(this.updates.enabled, this.channel.trim(), ''))
+              Button('立即检查').enabled(this.channel === this.updates.channel).onClick(() => this.check(true))
+              if (this.release) {
+                Button('跳过此版').onClick(() => this.configure(this.updates.enabled, this.updates.channel,
+                  this.release?.version ?? ''))
+              }
+            }
+            Text(this.updateMessage).fontSize(13)
+            if (this.release) {
+              Text(this.release.url).fontSize(14).copyOption(CopyOptions.LocalDevice)
+            }
+          }.enabled(!this.checking && this.ready)
+        }
       }
       if (this.busy) {
         LoadingProgress().width(24).height(24).color('#319987')

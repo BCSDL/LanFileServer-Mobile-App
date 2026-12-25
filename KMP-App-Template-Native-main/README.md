@@ -1,5 +1,15 @@
 # LanFileServer Mobile
 
+### 3.1.1 更新提醒（鸿蒙 0.2.1）
+
+打开「版本更新」可手动检查、跳过本版、启用每天自动检查（默认关闭，应用启动或回前台时检查）。检查只读取版本信息，不静默安装。安卓与 iOS 默认读取本仓库的 GitHub 最新正式发布；鸿蒙独立跟踪 harmonyApp/updates.json。只推送代码不触发正式版提醒。iOS 自动续签不等于升级。
+
+定制发行：将 HTTPS 清单地址填入「更新设置」并保存，留空恢复官方。使用系统信任的 TLS 证书、标准 443 端口，无重定向、查询串、账号或片段；发布页和清单应同域名。按平台或发行版分开维护，清单示例：
+```json
+{"version":"3.2.0","url":"https://downloads.example.org/mobile/releases"}
+```
+版本号使用三段十进制数。只在安装包可用后提高版本。自动检查不携带文件服务器身份信息。鸿蒙提供可复制的发布页地址，安装包需另行签名。
+
 Kotlin Multiplatform native client for [LanFileServer](https://github.com/BCSDL/LanFileServer). [Download the Windows server](https://github.com/BCSDL/LanFileServer/releases).
 
 The [HarmonyOS ARM64 client](harmonyApp/README.md) uses ArkUI and a native Kotlin protocol library.

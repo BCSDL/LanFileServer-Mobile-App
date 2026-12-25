@@ -127,6 +127,45 @@ function failHttp(status: number, paired: boolean): void {
 }
 
 /** 不携带配对凭据跳转到另一个地址；大文件由系统直接写入沙箱。 */
+const OFFICIAL = 'https://raw.githubusercontent.com/BCSDL/LanFileServer-Mobile-App/main/KMP-App-Template-Native-main/harmonyApp/updates.json';
+export const VERSION = '0.2.1';
+
+export interface Release {
+  version: string;
+  url: string;
+}
+
+export function updateOrigin(url: string): string {
+  if (url.length > 400 || !/^https:\/\/[a-zA-Z0-9.-]+(\/[a-zA-Z0-9._~\/-]*)?$/.test(url)) {
+    throw new Error('无效的 HTTPS 更新地址');
+  }
+  return 'https://' + url.split('/')[2];
+}
+
+export async function checkRelease(channel: string): Promise<Release | undefined> {
+  const feed = channel || OFFICIAL;
+  const origin = updateOrigin(feed);
+  const text = await request(origin, '', feed.substring(origin.length) || '/');
+  if (text.length > 131072) {
+    throw new Error('更新清单过大');
+  }
+  const release = JSON.parse(text) as Release;
+  if (typeof release.version !== 'string' || typeof release.url !== 'string' ||
+    !/^(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}$/.test(release.version) ||
+    (channel ? updateOrigin(release.url) !== origin :
+      release.url !== 'https://github.com/BCSDL/LanFileServer-Mobile-App/releases')) {
+    throw new Error('无效的更新清单');
+  }
+  const next = release.version.split('.');
+  const current = VERSION.split('.');
+  for (let i = 0; i < next.length; i++) {
+    if (next[i] !== current[i]) {
+      return Number(next[i]) > Number(current[i]) ? release : undefined;
+    }
+  }
+  return undefined;
+}
+
 async function request(base: string, pin: string, path: string, token: string = '',
   body: string = '', destination: string = '', approval: string = ''): Promise<string> {
   let rejected = false;

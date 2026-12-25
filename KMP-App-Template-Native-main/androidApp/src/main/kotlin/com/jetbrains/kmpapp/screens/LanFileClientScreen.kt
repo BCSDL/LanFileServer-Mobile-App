@@ -164,6 +164,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 fun LanFileClientScreen() {
     val viewModel: LanFileClientViewModel = koinViewModel()
     val state by viewModel.state.collectAsStateWithLifecycle()
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+        viewModel.checkUpdates(false)
+    }
     val context = LocalContext.current
     // Only decoded small covers, never credentials or originals. Scope to this directory and access policy.
     val cache = remember(state.selectedServer, state.breadcrumbs, state.protectedView) {
@@ -521,6 +524,10 @@ fun LanFileClientScreen() {
                         )
                     }
 
+                    item(key = "updates") {
+                        UpdatePanel(state, viewModel, Modifier.fillMaxWidth().widthIn(max = contentMaxWidth))
+                    }
+
                     item(key = "location") {
                         Column(Modifier.fillMaxWidth().widthIn(max = contentMaxWidth)) {
                             val name = defaultTree?.let {
@@ -688,6 +695,53 @@ fun LanFileClientScreen() {
             }
         }
         ViewerMark(state.viewerLabel, Modifier.fillMaxSize())
+    }
+}
+
+@Composable
+private fun UpdatePanel(state: LanClientUiState, viewModel: LanFileClientViewModel, modifier: Modifier) {
+    val settings = state.updates
+    val context = LocalContext.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var channel by rememberSaveable(settings.channel) { mutableStateOf(settings.channel) }
+    val edited = channel.trim() != settings.channel
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("版本更新 · " + settings.current, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "设置") }
+        }
+        if (settings.available) {
+            Text("可更新至 " + settings.latest + " · " + Uri.parse(settings.page).host)
+            Row {
+                Button(onClick = {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(settings.page))) }
+                        .onFailure { viewModel.reportError("无法打开浏览器") }
+                }) { Text("查看发布页") }
+                TextButton(onClick = viewModel::skipUpdate, enabled = !state.checkingUpdates) { Text("跳过此版") }
+            }
+        }
+        if (expanded) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("每天自动检查", Modifier.weight(1f))
+                androidx.compose.material3.Switch(checked = settings.enabled, onCheckedChange = {
+                    viewModel.saveUpdates(it, settings.channel)
+                })
+            }
+            OutlinedTextField(
+                value = channel, onValueChange = { channel = it }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(), label = { Text("自定义 HTTPS 清单") },
+                placeholder = { Text("留空使用官方 GitHub") }
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { viewModel.saveUpdates(settings.enabled, channel) }, enabled = edited) {
+                    Text("保存渠道")
+                }
+                TextButton(onClick = { viewModel.checkUpdates(true) }, enabled = !edited && !state.checkingUpdates) {
+                    Text(if (state.checkingUpdates) "正在检查" else "立即检查")
+                }
+            }
+            if (state.updateMessage.isNotBlank()) Text(state.updateMessage, style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 

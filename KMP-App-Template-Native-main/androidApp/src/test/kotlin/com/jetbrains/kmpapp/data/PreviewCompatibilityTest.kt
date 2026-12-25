@@ -19,6 +19,41 @@ import org.junit.Test
 
 class PreviewCompatibilityTest {
     @Test
+    fun channelsAreOptInAndSkipOnlyAppliesToOneRelease() {
+        val defaults = UpdateSettings()
+        assertFalse(defaults.due(100L))
+        val start = defaults.copy(enabled = true, lastCheck = 100L)
+        assertFalse(start.due(86_400_099L))
+        assertTrue(start.due(86_400_100L))
+        val release = start.parseRelease("""{"tag_name":"v3.10.0","url":"https://other.org"}""")
+        assertTrue(release.available)
+        assertEquals("https://github.com/BCSDL/LanFileServer-Mobile-App/releases/latest", release.page)
+        val skip = release.copy(skipped = "3.10.0")
+        assertFalse(skip.available)
+        assertTrue(skip.parseRelease("""{"tag_name":"3.10.1"}""").available)
+        assertFalse(skip.copy(latest = "3.1.0").available)
+        assertFalse(skip.withChannel("https://example.org/manifest").available)
+        assertTrue(runCatching { start.parseRelease("""{"tag_name":"v4.0.0-beta"}""") }.isFailure)
+    }
+
+    @Test
+    fun customFeedDoesNotReceiveFileCredentialsOrOpenOtherSites() = runBlocking {
+        val feed = UpdateSettings().withChannel("https://example.org/releases.json")
+        for (url in listOf("http://example.org", "https://user@example.org", "https://example.org/?key=X")) {
+            assertTrue(runCatching { feed.withChannel(url) }.isFailure)
+        }
+        val json = """{"version":"4.1.1","url":"https://example.org/download"}"""
+        assertTrue(runCatching { feed.parseRelease(json.replace("example.org", "other.org")) }.isFailure)
+        val client = HttpClient(MockEngine { request ->
+            assertNull(request.headers[HttpHeaders.Authorization])
+            assertNull(request.headers[HttpHeaders.Cookie])
+            assertEquals(feed.channel, request.url.toString())
+            respond(json)
+        })
+        client.use { assertTrue(feed.fetch(it).available) }
+    }
+
+    @Test
     fun themeOverridesBothSystemAppearances() {
         for (dark in listOf(true, false)) {
             assertEquals(dark, usesDarkTheme(ThemeMode.System, dark))
