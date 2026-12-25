@@ -115,6 +115,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -325,6 +327,17 @@ fun LanFileClientScreen() {
         onBack = viewModel::goBack,
     )
     LanFileTheme(state.themeMode) {
+        // 画中画使用 Activity 窗口本身。权限变化或预览关闭后，绝不能露出底下的目录。
+        if (activity?.inPicture == true && (kind != PreviewKind.Video || state.protectedView ||
+                previewItem?.rights?.preview != true)) {
+            Box(Modifier.fillMaxSize().background(Color.Black))
+            LaunchedEffect(Unit) {
+                playback.close()
+                viewModel.closePreview()
+                activity.finish()
+            }
+            return@LanFileTheme
+        }
         pickupLink?.let { link ->
             AlertDialog(onDismissRequest = { pickupLink = null }, title = { Text("打开临时取件页？") },
                 text = { Text("${link.host}\n仅在浏览器打开，不使用设备配对凭据。") },
@@ -436,7 +449,7 @@ fun LanFileClientScreen() {
                         viewModel.closePreview()
                         download(listOf(previewItem))
                     }),
-                    onDismiss = viewModel::closePreview)
+                    onDismiss = viewModel::closePreview, protectedVideo = state.protectedView)
                 return@let
             }
             PreviewDialog(
@@ -462,6 +475,7 @@ fun LanFileClientScreen() {
             )
         }
 
+        if (kind == PreviewKind.Video && previewItem != null) return@LanFileTheme
         Scaffold(
             topBar = {
                 TopAppBar(
@@ -1925,30 +1939,45 @@ private fun PreviewDialog(
 internal fun MediaWindow(
     preview: PreviewContent, viewer: String, placeholder: ImageBitmap?, previous: Boolean, next: Boolean,
     onStep: (Int) -> Unit, onDownload: (() -> Unit)?, onDismiss: () -> Unit,
+    protectedVideo: Boolean = true,
 ) {
     val photo = preview.kind == PreviewKind.Image
+    val activity = LocalActivity.current as? MainActivity
+    val picture = !photo && activity?.inPicture == true
+    val videoBounds = remember { android.graphics.Rect() }
     var immersive by rememberSaveable { mutableStateOf(false) }
-    Dialog(onDismissRequest = { if (immersive) immersive = false else onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    val dismiss = { if (immersive) immersive = false else onDismiss() }
+    val content: @Composable () -> Unit = {
         val view = LocalView.current
-        DisposableEffect(immersive, view) {
-            val window = (view.parent as? DialogWindowProvider)?.window
+        DisposableEffect(immersive, view, picture) {
+            val window = if (photo) (view.parent as? DialogWindowProvider)?.window else activity?.window
             val bars = window?.let { WindowCompat.getInsetsController(it, view) }
-            if (immersive) bars?.hide(WindowInsetsCompat.Type.systemBars())
-            onDispose { bars?.show(WindowInsetsCompat.Type.systemBars()) }
+            if (immersive && !picture) bars?.hide(WindowInsetsCompat.Type.systemBars())
+            onDispose { if (immersive && !picture) bars?.show(WindowInsetsCompat.Type.systemBars()) }
         }
         Surface(modifier = Modifier.fillMaxSize(), color = Color.Black, contentColor = Color.White) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(Modifier.fillMaxSize().then(if (immersive) Modifier else Modifier.safeDrawingPadding())) {
-                    if (!immersive) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.fillMaxSize().then(if (immersive || picture) Modifier else Modifier.safeDrawingPadding())) {
+                    if (!immersive && !picture) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭") }
                         Text(preview.fileName, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (onDownload != null) TextButton(onClick = onDownload) { Text("下载", color = Color.White) }
+                        if (!photo && !protectedVideo && activity?.supportsPicture == true) {
+                            val session = androidx.lifecycle.viewmodel.compose.viewModel<PlaybackSession>()
+                            TextButton(onClick = {
+                                val size = session.player?.videoSize ?: return@TextButton
+                                if (!activity.startPicture(size.width, size.height, videoBounds)) {
+                                    Toast.makeText(activity, "请在系统设置中允许画中画", Toast.LENGTH_SHORT).show()
+                                }
+                            }, enabled = session.player != null && session.failure == null) {
+                                Text("画中画", color = Color.White)
+                            }
+                        }
                         TextButton(onClick = { immersive = true }) { Text("全屏", color = Color.White) }
                     }
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         if (photo) DocumentPreview(preview, onTap = { immersive = !immersive }, onStep = onStep, placeholder = placeholder)
-                        else StreamPlayer(preview, Modifier.fillMaxSize(), immersive)
+                        else StreamPlayer(preview, Modifier.fillMaxSize(), immersive || picture, picture, videoBounds)
                     }
                     if (!immersive && photo && (previous || next)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -1957,13 +1986,21 @@ internal fun MediaWindow(
                         }
                     }
                 }
-                if (immersive) IconButton(onClick = { immersive = false },
+                if (immersive && !picture) IconButton(onClick = { immersive = false },
                     modifier = Modifier.align(Alignment.TopStart).safeDrawingPadding().background(Color.Black.copy(alpha = .5f))) {
                     Icon(Icons.Default.Close, "退出全屏")
                 }
                 ViewerMark(viewer, Modifier.matchParentSize())
             }
         }
+    }
+    if (photo) {
+        Dialog(onDismissRequest = dismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+            content = content)
+    } else {
+        BackHandler(enabled = !picture, onBack = dismiss)
+        content()
     }
 }
 
@@ -1973,6 +2010,8 @@ private fun StreamPlayer(
     preview: PreviewContent,
     modifier: Modifier = Modifier,
     immersive: Boolean = false,
+    picture: Boolean = false,
+    videoBounds: android.graphics.Rect? = null,
 ) {
     val context = LocalContext.current
     val activity = LocalActivity.current
@@ -2003,6 +2042,12 @@ private fun StreamPlayer(
     }
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) { checkScreen() }
     val player = session.player
+    if (picture && player != null) {
+        PictureControls(player)
+        androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+            if (!session.allowLockedPlayback) player.pause()
+        }
+    }
     var showSpeed by rememberSaveable { mutableStateOf(false) }
     if (showSpeed && player != null) {
         PlaybackSpeedPicker(session.speed, { player.setPlaybackSpeed(it); showSpeed = false }, { showSpeed = false })
@@ -2035,7 +2080,12 @@ private fun StreamPlayer(
             }
         } else if (player != null) {
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().onGloballyPositioned { layout ->
+                    if (videoBounds != null && !picture) {
+                        val frame = layout.boundsInWindow()
+                        videoBounds.set(frame.left.toInt(), frame.top.toInt(), frame.right.toInt(), frame.bottom.toInt())
+                    }
+                },
                 factory = {
                     PlayerView(it).apply {
                         val controls = findViewById<android.widget.LinearLayout>(androidx.media3.ui.R.id.exo_basic_controls)
@@ -2061,6 +2111,7 @@ private fun StreamPlayer(
                 onRelease = { it.player = null },
                 update = {
                     it.player = player
+                    it.useController = !picture
                     it.findViewWithTag<android.widget.Button>("media-speed")?.text = speedLabel(session.speed)
                 },
             )

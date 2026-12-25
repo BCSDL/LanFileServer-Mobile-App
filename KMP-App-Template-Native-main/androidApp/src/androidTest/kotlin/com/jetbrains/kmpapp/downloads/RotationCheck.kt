@@ -19,20 +19,21 @@ import java.util.concurrent.FutureTask
 internal class RotationCheck {
     private lateinit var current: MainActivity
 
-    fun show(activity: MainActivity, pin: String) {
+    fun show(activity: MainActivity, pin: String, picture: Boolean) {
         check(activity.packageName == "com.jetbrains.kmpapp.queuecheck")
         current = activity
         val clip = PreviewContent(
             fileName = "rotation.mp4", kind = PreviewKind.Video,
-            streamUrl = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2.mp4",
+            streamUrl = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2." +
+                if (picture) "black" else "mp4",
             bearerToken = "sample-only", certificateFingerprint = pin,
         )
         activity.setContent {
-            MediaWindow(clip, "", null, false, false, {}, null, activity::finish)
+            MediaWindow(clip, "", null, false, false, {}, null, activity::finish, protectedVideo = false)
         }
     }
 
-    fun run(runner: Instrumentation, checkLock: Boolean = false): String {
+    fun run(runner: Instrumentation, checkLock: Boolean = false, picture: Boolean = false): String {
         fun <T> ui(block: () -> T): T {
             val task = FutureTask { block() }
             runner.runOnMainSync(task)
@@ -52,6 +53,36 @@ internal class RotationCheck {
             val model = ui { session() }
             val player = ui { checkNotNull(model.player) }
             var speedReport = ""
+            if (picture) {
+                ui { player.volume = 0f }
+                for (rate in listOf(1f, 2f)) {
+                    ui {
+                        player.setPlaybackSpeed(rate)
+                        player.seekTo(19000)
+                    }
+                    await("black start") { player.isPlaying && player.currentPosition in 20000..23500 }
+                    val before = ui { player.currentPosition }
+                    if (rate == 2f) {
+                        check(ui { current.startPicture(640, 360) }) { "System denied picture in picture" }
+                        await("pip") { current.inPicture }
+                    }
+                    val start = SystemClock.elapsedRealtime()
+                    while (ui { player.currentPosition } < 35000) {
+                        check(SystemClock.elapsedRealtime() - start < 21000) { "Stuck at ${ui { player.currentPosition }}" }
+                        Thread.sleep(100)
+                    }
+                    val elapsed = SystemClock.elapsedRealtime() - start
+                    check(ui { player === session().player && player.playbackParameters.speed == rate })
+                    check(elapsed * rate < 19000) { "Slow black interval: $elapsed ms" }
+                    speedReport += "$rate x $before -> ${ui { player.currentPosition }} in $elapsed ms; "
+                }
+                ui { player.pause() }
+                Thread.sleep(400)
+                val paused = ui { player.currentPosition }
+                Thread.sleep(750)
+                check(ui { current.inPicture && !player.isPlaying && player.currentPosition == paused })
+                return "PASS: black seek >5GB; PiP + pause; $speedReport"
+            }
             if (ui { player.duration >= 19000 }) {
                 var stalls = 0
                 ui {
@@ -81,7 +112,6 @@ internal class RotationCheck {
             }
             await("seek") { player.isPlaying && player.currentPosition >= 1400 && frames > 0 }
             fun rotate(paused: Boolean): String {
-                val previous = ui { current }
                 val landscape = ui { current.resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE }
                 val expected = if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
                 if (paused) {
@@ -102,8 +132,8 @@ internal class RotationCheck {
                         else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     position
                 }
-                await("rotation to $expected") { current !== previous && current.resources.configuration.orientation == expected }
-                await("new surface") { frames > 0 || model.player !== player }
+                await("rotation to $expected") { current.resources.configuration.orientation == expected }
+                await("surface") { current.window.decorView.isShown && (player.isPlaying || paused) }
                 Thread.sleep(180)
                 return ui {
                     check(model === session() && model.player === player) { "Player replaced" }

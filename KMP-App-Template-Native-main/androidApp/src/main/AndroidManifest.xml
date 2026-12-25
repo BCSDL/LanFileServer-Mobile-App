@@ -42,6 +42,8 @@
 
         <activity
             android:exported="true"
+            android:supportsPictureInPicture="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
             android:windowSoftInputMode="adjustResize"
             android:name=".MainActivity">
             <intent-filter>
