@@ -1914,6 +1914,7 @@ private struct InlineVideo: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
+        controller.delegate = context.coordinator
         controller.showsPlaybackControls = true
         controller.videoGravity = .resizeAspect
         controller.view.backgroundColor = .black
@@ -1934,9 +1935,30 @@ private struct InlineVideo: UIViewControllerRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(onRemove: onRemove) }
 
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
         let onRemove: () -> Void
         init(onRemove: @escaping () -> Void) { self.onRemove = onRemove }
+
+        func playerViewController(_ controller: AVPlayerViewController,
+                                  willEndFullScreenPresentationWithAnimationCoordinator transition: UIViewControllerTransitionCoordinator) {
+            guard let player = controller.player, let item = player.currentItem else { return }
+            let snapshot = FullscreenPlayback(status: player.timeControlStatus, rate: player.rate,
+                                              defaultRate: player.defaultRate)
+            transition.animate(alongsideTransition: nil) { [weak controller, weak player, weak item] context in
+                guard !context.isCancelled else { return }
+                // AVKit finishes restoring the inline controls on the main run loop.
+                DispatchQueue.main.async {
+                    guard let controller, let player, let item,
+                          controller.player === player, player.currentItem === item,
+                          controller.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
+                          item.status == .readyToPlay,
+                          let rate = snapshot.resumeRate(after: player.timeControlStatus,
+                                                         position: player.currentTime().seconds,
+                                                         duration: item.duration.seconds) else { return }
+                    player.rate = rate
+                }
+            }
+        }
 
         private var protection: UIHostingController<AnyView>?
         private var label: String?
@@ -1963,6 +1985,7 @@ private struct InlineVideo: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
+        controller.delegate = nil
         controller.player?.pause()
         controller.player = nil
         coordinator.onRemove()

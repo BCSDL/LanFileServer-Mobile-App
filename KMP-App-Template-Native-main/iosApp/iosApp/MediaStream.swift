@@ -6,6 +6,21 @@ import ImageIO
 import Security
 import UniformTypeIdentifiers
 
+/// 只补偿退出全屏时播放器产生的暂停，不改变用户主动暂停或正在播放的状态。
+struct FullscreenPlayback {
+    private let rate: Float
+
+    init(status: AVPlayer.TimeControlStatus, rate: Float, defaultRate: Float) {
+        self.rate = status == .paused ? 0 : (rate > 0 ? rate : defaultRate)
+    }
+
+    func resumeRate(after status: AVPlayer.TimeControlStatus, position: Double, duration: Double) -> Float? {
+        guard rate > 0, status == .paused, position.isFinite,
+              !duration.isFinite || position < duration else { return nil }
+        return rate
+    }
+}
+
 /// 配对时有指纹就必须匹配；正式证书使用系统信任链。文件读取不跟随重定向。
 final class PairedFileSession: NSObject, URLSessionTaskDelegate {
     private let fingerprint: String

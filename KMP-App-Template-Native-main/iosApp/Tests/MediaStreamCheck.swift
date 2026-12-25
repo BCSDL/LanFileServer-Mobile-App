@@ -14,6 +14,16 @@ struct MediaStreamCheck {
             log("Media verification timed out")
             exit(1)
         }
+        let running = FullscreenPlayback(status: .playing, rate: 1.5, defaultRate: 1)
+        let stopped = FullscreenPlayback(status: .paused, rate: 0, defaultRate: 1.5)
+        let loading = FullscreenPlayback(status: .waitingToPlayAtSpecifiedRate, rate: 0, defaultRate: 1.25)
+        precondition(running.resumeRate(after: .paused, position: 4, duration: 10) == 1.5)
+        precondition(stopped.resumeRate(after: .paused, position: 4, duration: 10) == nil)
+        precondition(loading.resumeRate(after: .paused, position: 4, duration: 10) == 1.25)
+        precondition(running.resumeRate(after: .playing, position: 4, duration: 10) == nil)
+        precondition(running.resumeRate(after: .paused, position: 10, duration: 10) == nil)
+        precondition(running.resumeRate(after: .paused, position: .nan, duration: 10) == nil)
+        log("FULLSCREEN PLAYBACK STATE PASS")
         let pin = CommandLine.arguments[1]
         let url = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2."
         func makeStream(_ ext: String, token: String = "sample-only", badPin: Bool = false) throws -> MediaStream {
