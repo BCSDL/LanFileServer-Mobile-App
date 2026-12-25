@@ -1674,6 +1674,33 @@ private fun PreviewDialog(
     }
 }
 
+private class PlaybackBookmark {
+    var position = 0L
+    var playing = true
+    var speed = 1f
+}
+
+@Composable
+private fun TrackMenu(
+    modifier: Modifier, default: String, choices: List<MediaTrack>, selected: String, onSelect: (String) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier) {
+        TextButton(onClick = { open = true }) {
+            Text(choices.firstOrNull { it.id == selected }?.label ?: default,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            (listOf(MediaTrack("", default)) + choices).forEach { track ->
+                DropdownMenuItem(text = {
+                    Text(track.label, color = if (selected == track.id) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }, onClick = { open = false; onSelect(track.id) })
+            }
+        }
+    }
+}
+
 @Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private fun StreamPlayer(
@@ -1684,11 +1711,31 @@ private fun StreamPlayer(
     var attempt by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
     var choice by remember(preview) { mutableStateOf("自动") }
     var height by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var fallback by remember(preview, choice, height, attempt) { mutableStateOf(false) }
+    val bookmark = remember(preview) { PlaybackBookmark() }
+    var tracks by remember(preview) { mutableStateOf<MediaTracks?>(null) }
+    var audio by remember(preview) { mutableStateOf("") }
+    var subtitle by remember(preview) { mutableStateOf("") }
+    DisposableEffect(preview) {
+        val probe = CompatibleSession(preview, 0, false)
+        val scope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate)
+        val job = scope.launch {
+            try {
+                tracks = withContext(Dispatchers.IO) { probe.tracks() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 旧版服务没有轨道接口，仍可直放和自动回退。
+            }
+        }
+        onDispose { job.cancel(); probe.close() }
+    }
+    var fallback by remember(preview, choice, height, attempt, audio, subtitle) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
-    val compatibility = fallback || choice == "兼容" || height > 0
-    val session = remember(preview, choice, height, fallback, attempt) {
-        if (compatibility) CompatibleSession(preview, height, !fallback) else null
+    val compatibility = fallback || choice == "兼容" || height > 0 ||
+        (choice != "原片" && (audio.isNotEmpty() || subtitle.isNotEmpty()))
+    val session = remember(preview, choice, height, fallback, attempt, audio, subtitle) {
+        if (compatibility) CompatibleSession(preview, height, choice == "兼容" || height > 0,
+            audio.toIntOrNull(), subtitle, tracks?.revision.orEmpty()) else null
     }
     var playlist by remember(session) { mutableStateOf<String?>(null) }
     var openingError by remember(session) { mutableStateOf<String?>(null) }
@@ -1733,10 +1780,17 @@ private fun StreamPlayer(
         }
         player?.apply {
             addListener(listener)
+            if (bookmark.position > 0) seekTo(bookmark.position)
+            setPlaybackSpeed(bookmark.speed)
+            playWhenReady = bookmark.playing
             prepare()
-            play()
         }
         onDispose {
+            if (player != null && player.playbackState != Player.STATE_IDLE) {
+                bookmark.position = player.currentPosition.coerceAtLeast(0)
+                bookmark.playing = player.playWhenReady
+                bookmark.speed = player.playbackParameters.speed
+            }
             player?.removeListener(listener)
             player?.release()
         }
@@ -1770,6 +1824,16 @@ private fun StreamPlayer(
                             })
                         }
                     }
+                }
+            }
+        }
+        tracks?.takeIf { choice != "原片" && (it.audio.size > 1 || it.subtitles.isNotEmpty()) }?.let { list ->
+            Row(Modifier.fillMaxWidth()) {
+                if (list.audio.size > 1) {
+                    TrackMenu(Modifier.weight(1f), "默认音轨", list.audio, audio) { audio = it }
+                }
+                if (list.subtitles.isNotEmpty()) {
+                    TrackMenu(Modifier.weight(1f), "关闭字幕", list.subtitles, subtitle) { subtitle = it }
                 }
             }
         }

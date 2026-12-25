@@ -55,27 +55,54 @@ internal fun createStreamPlayer(context: Context, preview: PreviewContent, hls: 
 /** 服务端只返回会话号，不接受可改变配对凭据目的地的播放地址。 */
 internal class MediaStartException(message: String) : IOException(message)
 
-internal class CompatibleSession(preview: PreviewContent, height: Int, force: Boolean) : AutoCloseable {
+internal data class MediaTrack(val id: String, val label: String)
+internal data class MediaTracks(val revision: String, val audio: List<MediaTrack>, val subtitles: List<MediaTrack>)
+
+internal class CompatibleSession(
+    preview: PreviewContent, height: Int, force: Boolean,
+    private val audio: Int? = null, private val subtitle: String = "", revision: String = "",
+) : AutoCloseable {
     private val url = preview.streamUrl.toHttpUrl().also {
         require(it.isHttps && it.encodedPath.endsWith("/api/stream") && preview.bearerToken.isNotBlank())
     }
     private val client = secureLanClient(url.newBuilder().encodedPath("/").query(null).build().toString(),
-        preview.certificateFingerprint).newBuilder().callTimeout(25, TimeUnit.SECONDS).build()
+        preview.certificateFingerprint).newBuilder().readTimeout(40, TimeUnit.SECONDS).callTimeout(45, TimeUnit.SECONDS).build()
     private val base = url.newBuilder().query(null).removePathSegment(url.pathSize - 1).addPathSegment("media").build()
-    private val request = Request.Builder().header("Authorization", "Bearer ${preview.bearerToken}")
-    private val start = client.newCall(request.url(base.newBuilder().addPathSegment("start").encodedQuery(url.encodedQuery)
-        .addQueryParameter("height", height.toString()).addQueryParameter("force", force.toString()).build())
+    private val request = Request.Builder().url(url).header("Authorization", "Bearer ${preview.bearerToken}").build()
+    private val probe = client.newCall(request.newBuilder().url(base.newBuilder().addPathSegment("tracks")
+        .encodedQuery(url.encodedQuery).build()).build())
+    private val start = client.newCall(request.newBuilder().url(base.newBuilder().addPathSegment("start").encodedQuery(url.encodedQuery)
+        .addQueryParameter("height", height.toString()).addQueryParameter("force", force.toString()).apply {
+            if (audio != null) addQueryParameter("audio", audio.toString())
+            if (subtitle.isNotEmpty()) addQueryParameter("subtitle", subtitle)
+            if (audio != null || subtitle.isNotEmpty()) addQueryParameter("revision", revision)
+        }.build())
         .post(ByteArray(0).toRequestBody()).build())
     @Volatile private var resource: String? = null
     @Volatile private var stopped = false
     var mode = ""
         private set
 
+    fun tracks(): MediaTracks = probe.execute().use { response ->
+        if (!response.isSuccessful) throw MediaStartException("无法加载轨道")
+        val data = JSONObject(response.body.string())
+        fun choices(key: String): List<MediaTrack> {
+            val list = data.getJSONArray(key)
+            return List(list.length().coerceAtMost(32)) { i ->
+                val item = list.getJSONObject(i)
+                MediaTrack(item.getString("id"), item.getString("label"))
+            }
+        }
+        MediaTracks(data.getString("revision"), choices("audio"), choices("subtitles"))
+    }
+
     fun open(): String = start.execute().use { response ->
         if (response.code != 200) {
             throw MediaStartException(when (response.code) {
                 401, 403 -> "配对已失效或没有读取权限"
                 404, 503 -> "服务器未启用兼容播放"
+                409 -> "文件或轨道已变化，请重新打开"
+                400, 422 -> "无法使用所选轨道，请换一条或关闭字幕"
                 429 -> "服务器正在处理其他媒体，请稍后重试"
                 else -> "无法转换此媒体（HTTP ${response.code}）"
             })
@@ -86,6 +113,11 @@ internal class CompatibleSession(preview: PreviewContent, height: Int, force: Bo
         mode = data.getString("mode")
         val location = "$base/$id"
         resource = location
+        if ((audio != null && data.optInt("audio", -1) != audio) ||
+            (subtitle.isNotEmpty() && data.optString("subtitle") != subtitle)) {
+            close()
+            throw MediaStartException("服务端没有确认所选轨道")
+        }
         if (stopped) close()
         "$location/index.m3u8"
     }
@@ -93,9 +125,10 @@ internal class CompatibleSession(preview: PreviewContent, height: Int, force: Bo
     override fun close() {
         stopped = true
         start.cancel()
+        probe.cancel()
         val target = resource ?: return
         resource = null
-        client.newCall(request.url(target).delete().build()).enqueue(object : Callback {
+        client.newCall(request.newBuilder().url(target).delete().build()).enqueue(object : Callback {
             override fun onResponse(call: Call, response: Response) = response.close()
             override fun onFailure(call: Call, e: IOException) = Unit
         })

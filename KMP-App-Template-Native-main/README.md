@@ -5,6 +5,12 @@ Kotlin Multiplatform native client for [LanFileServer](https://github.com/BCSDL/
 The [HarmonyOS ARM64 client](harmonyApp/README.md) uses ArkUI and a native Kotlin protocol library.
 It is currently a read-only preview build, with separate build and device-signing steps.
 
+## 音轨和字幕（Android / iOS 2.1.0）
+
+使用服务端 2.1.0 并启用兼容播放。在“自动”或“兼容”下打开视频，有多条音轨或可用字幕时会出现对应菜单。切换时播放器会重新缓冲并尝试回到原来的时间点。“原片”不应用服务端选轨。字幕只烧进本次播放画面，下载的仍是原文件。
+
+例如把 UTF-8 的「旅行.zh.srt」和「旅行.mkv」放在同一个共享目录，重新打开视频即可选「外挂 · zh.srt」。字幕也支持内嵌文本轨；图片字幕暂不支持。旧服务端仍可播放，但没有这些菜单。
+
 ## 音视频预览（1.8.0）
 
 点文件名在线播放。iOS 使用 AVFoundation，Android 使用 Media3。媒体请求只访问已配对的 HTTPS 文件接口，不向外部播放器转交地址或凭据。视频拖动依赖服务器保留 Range、Content-Range、ETag 和 206 响应，反向代理不要把分段改成完整下载。播放卡住时先看错误提示：证书问题请核对电脑身份；403 由管理员确认共享范围；文件变化后刷新目录；解码失败可下载原件，再用本地播放器打开。

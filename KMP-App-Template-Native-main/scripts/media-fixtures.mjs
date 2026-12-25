@@ -65,10 +65,11 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
             if (url.searchParams.get('rootId') !== 'test' || !url.searchParams.get('path')?.startsWith('/样片 #1+2.')) return done(400);
             const audio = url.searchParams.get('path').endsWith('.aiff');
             res.setHeader('Content-Type', 'application/json');
-            if (!audio && (url.searchParams.get('revision') !== mediaId || url.searchParams.get('audio') !== '1'
+            const selected = url.searchParams.has('subtitle') || url.searchParams.has('audio');
+            if (selected && (url.searchParams.get('revision') !== mediaId || url.searchParams.get('audio') !== '1'
                 || url.searchParams.get('subtitle') !== 's0')) return done(400);
-            return res.end(JSON.stringify({id: audio ? audioId : mediaId, mode: audio ? 'audio' : 'video',
-                audio: audio ? 0 : 1, subtitle: audio ? '' : 's0'}));
+            return res.end(JSON.stringify({id: audio ? audioId : mediaId, mode: audio ? 'audio' : selected ? 'video' : 'remux',
+                audio: selected ? 1 : 0, subtitle: selected ? 's0' : ''}));
         }
         const [, , , id, part] = url.pathname.split('/');
         console.log('HLS', req.method, part);

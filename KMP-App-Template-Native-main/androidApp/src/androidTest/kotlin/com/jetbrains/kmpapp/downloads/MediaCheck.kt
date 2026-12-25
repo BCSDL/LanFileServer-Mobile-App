@@ -23,7 +23,8 @@ internal fun Instrumentation.checkMedia(pin: String, server: Boolean): String {
     val formats = videos + listOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff")
     val results = mutableListOf<String>()
     val hls = listOf("hls-mkv", "hls-aiff")
-    val cases = if (server) hls + "force-mkv" else formats + hls + listOf("cover", "forbidden", "redirect", "badpin", "expired")
+    val cases = if (server) hls + listOf("force-mkv", "tracks-mkv", "external-mkv")
+        else formats + hls + listOf("cover", "forbidden", "redirect", "badpin", "expired")
     for (ext in cases) {
         val actual = if (ext == "expired" || ext == "badpin") "mp4" else ext.substringAfter('-')
         val preview = PreviewContent(
@@ -49,10 +50,17 @@ internal fun Instrumentation.checkMedia(pin: String, server: Boolean): String {
         lateinit var player: ExoPlayer
         var texture: SurfaceTexture? = null
         var surface: Surface? = null
-        val session = if (ext in hls || server) CompatibleSession(preview, 0, ext.startsWith("force")) else null
+        val selected = ext == "tracks-mkv" || ext == "external-mkv"
+        val session = if (selected) {
+            val tracks = CompatibleSession(preview, 0, false).use { it.tracks() }
+            check(tracks.audio.map { it.id } == listOf("0", "1"))
+            val subtitle = tracks.subtitles.single { if (ext == "tracks-mkv") it.id == "s0" else it.id.startsWith("f") }
+            CompatibleSession(preview, 0, false, 1, subtitle.id, tracks.revision)
+        } else if (ext in hls || server) CompatibleSession(preview, 0, ext.startsWith("force")) else null
         val seekTime = if (server) 9500L else 3500L
         try {
             val playlist = session?.open()
+            if (selected) check(session?.mode == "video")
             runOnMainSync {
                 player = createStreamPlayer(targetContext, preview, playlist)
                 player.volume = 0f
