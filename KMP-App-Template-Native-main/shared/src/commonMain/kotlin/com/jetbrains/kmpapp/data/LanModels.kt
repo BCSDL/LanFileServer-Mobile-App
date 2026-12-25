@@ -71,6 +71,18 @@ data class PairedServer(
 )
 
 @Serializable
+data class FileRights(
+    val preview: Boolean = true,
+    val download: Boolean = true,
+    val upload: Boolean = true,
+    val createFolder: Boolean = true,
+    val delete: Boolean = false,
+    val renameFile: Boolean = false,
+    val renameFolder: Boolean = false,
+    val overwrite: Boolean = false,
+)
+
+@Serializable
 data class FileItem(
     val rootId: String = "",
     val name: String = "",
@@ -80,9 +92,25 @@ data class FileItem(
     val modifiedTime: Long = 0,
     val etag: String = "",
     val permission: String = "",
+    val rights: FileRights = FileRights(),
 ) {
     val isFolder: Boolean
         get() = type == "folder"
+
+    val canRename: Boolean
+        get() = path != "/" && if (isFolder) rights.renameFolder else rights.renameFile
+
+    val lockedExtension: String
+        get() = if (isFolder || '.' !in name) "" else "." + name.substringAfterLast('.')
+
+    val editableName: String get() = name.removeSuffix(lockedExtension)
+
+    fun renameTarget(input: String): String {
+        val stem = input.trim()
+        require(stem.isNotEmpty() && !stem.endsWith('.')) { "名称无效" }
+        require(isFolder || lockedExtension.isNotEmpty() || '.' !in stem) { "不能为无扩展名的文件添加后缀" }
+        return stem + lockedExtension
+    }
 }
 
 fun FileItem.fileKey(): String = listOf(rootId, path, name, type).joinToString("|")
@@ -147,6 +175,7 @@ data class Breadcrumb(
     val rootId: String?,
     val path: String,
     val permission: String = "",
+    val rights: FileRights = FileRights(),
 )
 
 enum class PreviewKind {
@@ -326,6 +355,12 @@ data class LanClientUiState(
             val rootAllowsWrite = rootPermission.isBlank() || rootPermission in setOf("readwrite", "admin")
             return canWrite && currentRootId != null && rootAllowsWrite
         }
+
+    val canUpload: Boolean get() = canMutateCurrentFolder && breadcrumbs.last().rights.upload
+    val canCreateFolder: Boolean get() = canUpload && breadcrumbs.last().rights.createFolder
+    val canDeleteSelected: Boolean get() = canMutateCurrentFolder && selectedItems.isNotEmpty() &&
+        selectedItems.all { it.path != "/" && it.rights.delete }
+    val canDownloadSelected: Boolean get() = selectedItems.all { it.rights.download }
 
     val selectedItems: List<FileItem>
         get() = files.filter { selectedFileKeys.contains(it.fileKey()) }

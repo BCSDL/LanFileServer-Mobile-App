@@ -75,7 +75,7 @@ struct ListView: View {
                         onDeleteSelected: { pendingDeleteItems = state.selectedItems },
                         onRename: { item in
                             pendingRenameItem = item
-                            renameText = item.name
+                            renameText = item.editableName
                         },
                         onDelete: { pendingDeleteItems = [$0] },
                         isPreparingExport: isPreparingExport,
@@ -183,7 +183,7 @@ struct ListView: View {
                     set: { if !$0 { pendingRenameItem = nil } }
                 )
             ) {
-                TextField("新名称", text: $renameText)
+                TextField("新名称（后缀不变）", text: $renameText)
                 Button("取消", role: .cancel) { pendingRenameItem = nil }
                 Button("保存") {
                     if let item = pendingRenameItem {
@@ -582,7 +582,7 @@ private struct BrowserPanel: View {
                     Label("上传文件", systemImage: "square.and.arrow.up")
                 }
                 .buttonStyle(.bordered)
-                .disabled(!state.canMutateCurrentFolder || state.isLoading)
+                .disabled(!state.canUpload || state.isLoading)
 
                 if state.currentRootId != nil && !state.canMutateCurrentFolder {
                     Text("当前客户端或共享目录为只读")
@@ -698,18 +698,18 @@ private struct SelectionPanel: View {
                     .disabled(state.selectedItems.isEmpty)
                 Button("批量下载", action: onDownloadSelected)
                     .buttonStyle(.borderedProminent)
-                    .disabled(state.selectedFiles.isEmpty || state.isLoading)
+                    .disabled(!state.canDownloadSelected || state.selectedFiles.isEmpty || state.isLoading)
                 Button("打包 ZIP", action: onDownloadZip)
                     .buttonStyle(.borderedProminent)
-                    .disabled(state.selectedItems.isEmpty || state.isLoading)
+                    .disabled(!state.canDownloadSelected || state.selectedItems.isEmpty || state.isLoading)
                 Button("批量另存为", action: onSaveSelectedAs)
                     .buttonStyle(.bordered)
-                    .disabled(state.selectedFiles.isEmpty || state.isLoading || isPreparingExport)
+                    .disabled(!state.canDownloadSelected || state.selectedFiles.isEmpty || state.isLoading || isPreparingExport)
                 Button("删除所选", role: .destructive, action: onDeleteSelected)
                     .buttonStyle(.bordered)
                     .disabled(
                         state.selectedItems.isEmpty ||
-                        !state.canMutateCurrentFolder ||
+                        !state.canDeleteSelected ||
                         state.selectedItems.contains(where: { $0.path == "/" }) ||
                         state.isLoading
                     )
@@ -781,17 +781,17 @@ private struct FileRow: View {
                         .disabled(!canPreview)
                     Button(action: onDownload) {
                         Label("下载", systemImage: "arrow.down.circle")
-                    }
+                    }.disabled(!item.rights.download)
                 }
                 Divider()
                 Button(action: onRename) {
                     Label("重命名", systemImage: "pencil")
                 }
-                    .disabled(!canMutate)
+                    .disabled(!canMutate || !item.canRename)
                 Button(role: .destructive, action: onDelete) {
                     Label("删除", systemImage: "trash")
                 }
-                    .disabled(!canMutate)
+                    .disabled(!canMutate || !item.rights.delete)
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)

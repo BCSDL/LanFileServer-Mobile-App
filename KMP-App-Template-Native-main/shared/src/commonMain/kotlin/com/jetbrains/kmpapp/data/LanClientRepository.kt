@@ -242,13 +242,13 @@ class LanClientRepository(
 
     suspend fun deleteFiles(server: PairedServer, items: List<FileItem>): FileMutationResponse {
         require(canWrite(server)) { "当前客户端只有只读权限，不能删除文件" }
-        require(items.all(::rootAllowsWrite)) { "当前共享目录只有只读权限，不能删除文件" }
+        require(items.all { rootAllowsWrite(it) && it.rights.delete }) { "当前目录没有删除权限" }
         return api.deleteFiles(server, items)
     }
 
     suspend fun renameFile(server: PairedServer, item: FileItem, newName: String): FileMutationResponse {
         require(canWrite(server)) { "当前客户端只有只读权限，不能重命名文件" }
-        require(rootAllowsWrite(item)) { "当前共享目录只有只读权限，不能重命名文件" }
+        require(rootAllowsWrite(item) && item.canRename) { "未获得重命名权限" }
         val normalizedName = newName.trim()
         require(normalizedName.isNotBlank()) { "新名称不能为空" }
         require('/' !in normalizedName && '\\' !in normalizedName) { "名称不能包含路径分隔符" }
@@ -260,11 +260,11 @@ class LanClientRepository(
     }
 
     fun canPreview(item: FileItem): Boolean {
-        return !item.isFolder && previewKind(item) != null
+        return item.rights.preview && !item.isFolder && previewKind(item) != null
     }
 
     fun canAutoThumbnail(server: PairedServer, item: FileItem): Boolean {
-        if (item.isFolder) return false
+        if (item.isFolder || !item.rights.preview) return false
         return when (previewKind(item)) {
             PreviewKind.Image -> thumbnailSupport.value[server.capabilityKey()] != false
             PreviewKind.Text -> true
@@ -274,6 +274,7 @@ class LanClientRepository(
 
     @OptIn(ExperimentalEncodingApi::class)
     suspend fun preview(server: PairedServer, item: FileItem): PreviewContent {
+        require(item.rights.preview) { "没有预览权限" }
         require(!item.isFolder) { "请选择文件预览" }
         val previewKind = previewKind(item)
             ?: throw IllegalStateException("该文件类型暂不支持在线预览，请下载后打开")
@@ -320,7 +321,7 @@ class LanClientRepository(
 
     /** 媒体仅构造已配对的流描述，绝不为缩略图调用整文件下载。 */
     suspend fun rowThumbnail(server: PairedServer, item: FileItem): PreviewContent? {
-        if (item.isFolder) return null
+        if (item.isFolder || !item.rights.preview) return null
         return when (val kind = previewKind(item)) {
             PreviewKind.Video, PreviewKind.Audio -> systemPreview(server, item, kind)
             else -> thumbnail(server, item)

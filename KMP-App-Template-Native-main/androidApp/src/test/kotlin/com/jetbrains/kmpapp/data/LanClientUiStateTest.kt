@@ -9,6 +9,19 @@ import org.junit.Test
 import kotlinx.serialization.json.Json
 
 class LanClientUiStateTest {
+    @Test
+    fun legacyWritesDoNotImplicitlyGrantRenameOrDelete() {
+        val item = Json.decodeFromString<FileItem>("""{"path":"/a.TXT","name":"a.TXT","permission":"readwrite"}""")
+        assertFalse(item.canRename)
+        assertFalse(item.rights.delete)
+        val granted = item.copy(rights = FileRights(renameFile = true))
+        assertTrue(granted.canRename)
+        assertEquals("report.TXT", granted.renameTarget("report"))
+        assertFalse(granted.copy(type = "folder").canRename)
+        assertFalse(granted.copy(path = "/").canRename)
+        assertThrows(IllegalArgumentException::class.java) { granted.copy(name = "noext").renameTarget("test.txt") }
+    }
+
     private val pairingJson = Json { ignoreUnknownKeys = true }
 
     @Test

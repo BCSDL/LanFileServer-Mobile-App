@@ -242,6 +242,7 @@ class LanFileClientViewModel(
                     rootId = item.rootId,
                     path = item.path,
                     permission = item.permission.ifBlank { it.breadcrumbs.lastOrNull()?.permission.orEmpty() },
+                    rights = item.rights,
                 ),
                 files = emptyList(),
                 preview = null,
@@ -341,12 +342,13 @@ class LanFileClientViewModel(
         val server = snapshot.selectedServer ?: error("请先选择服务器")
         val current = snapshot.breadcrumbs.lastOrNull() ?: error("当前目录无效")
         require(item.path != "/") { "不能重命名共享根目录" }
-        val response = repository.renameFile(server, item, newName)
+        val target = item.renameTarget(newName)
+        val response = repository.renameFile(server, item, target)
         loadFilesNow(server, current.rootId, current.path, showEmptyMessage = false)
         _state.update {
             it.copy(
                 selectedFileKeys = emptySet(),
-                message = response.message.ifBlank { "已重命名为 ${newName.trim()}" },
+                message = response.message.ifBlank { "已重命名为 $target" },
                 error = null,
             )
         }
@@ -791,6 +793,7 @@ class LanFileClientViewModel(
                     singleRoot.rootId,
                     singleRoot.path,
                     singleRoot.permission,
+                    singleRoot.rights,
                 ),
                 showEmptyMessage = showEmptyMessage,
             )
@@ -820,7 +823,11 @@ class LanFileClientViewModel(
                 current.sortKey != snapshot.sortKey || current.sortDirection != snapshot.sortDirection) return@update current
             current.copy(
                 files = files,
-                breadcrumbs = breadcrumbs ?: current.breadcrumbs,
+                breadcrumbs = breadcrumbs ?: current.breadcrumbs.map { crumb ->
+                    val entry = files.firstOrNull()
+                    if (entry == null || crumb.rootId != entry.rootId) crumb
+                    else crumb.copy(permission = entry.permission.ifBlank { crumb.permission }, rights = entry.rights)
+                },
                 selectedFileKeys = current.selectedFileKeys.intersect(fileKeys),
                 previewableFileKeys = previewableKeys,
                 preview = current.preview?.takeIf { preview ->
@@ -906,6 +913,7 @@ class LanFileClientViewModel(
         }
         if (event.type == "clients.changed") {
             handleClientChangedEvent(event)
+            _state.update { it.copy(preview = null) }
         }
         if (event.type == "roots.changed") {
             handleRootChangedEvent(event)

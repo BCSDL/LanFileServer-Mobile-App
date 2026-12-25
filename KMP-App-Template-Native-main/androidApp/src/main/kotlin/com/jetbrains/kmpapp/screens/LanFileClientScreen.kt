@@ -225,7 +225,7 @@ fun LanFileClientScreen() {
     val saveFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), ::picked)
     fun download(items: List<FileItem>, zip: Boolean = false, saveAs: Boolean = false, tree: Boolean = false) {
         val serverId = state.selectedServerId ?: return
-        if (items.isEmpty()) return
+        if (items.isEmpty() || items.any { !it.rights.download }) return
         val task = Transfer("", serverId, items, zip, tree = tree)
         if (saveAs) {
             picker.pending = task
@@ -317,13 +317,14 @@ fun LanFileClientScreen() {
                         value = renameText,
                         onValueChange = { renameText = it },
                         label = { Text("新名称") },
+                        suffix = { Text(item.lockedExtension) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 },
                 confirmButton = {
                     TextButton(
-                        enabled = renameText.trim().isNotEmpty() && renameText.trim() != item.name,
+                        enabled = renameText.trim().isNotEmpty() && renameText.trim() != item.editableName,
                         onClick = {
                             val newName = renameText
                             pendingRenameItem = null
@@ -342,13 +343,9 @@ fun LanFileClientScreen() {
         }
 
         state.preview?.let { preview ->
-            val previewItem = FileItem(
-                rootId = preview.rootId,
-                name = preview.fileName,
-                path = preview.path,
-                size = preview.size,
-            )
+            val previewItem = state.files.firstOrNull { it.path == preview.path && it.rootId == preview.rootId } ?: return@let
             PreviewDialog(
+                allowDownload = previewItem.rights.download,
                 preview = preview,
                 onDownload = {
                     viewModel.closePreview()
@@ -501,7 +498,7 @@ fun LanFileClientScreen() {
                                 val serverId = state.selectedServerId
                                 val folder = state.breadcrumbs.lastOrNull()
                                 val root = folder?.rootId
-                                if (serverId != null && root != null && state.canMutateCurrentFolder) {
+                                if (serverId != null && root != null && state.canUpload) {
                                     picker.uploadTarget = Triple(serverId, root, folder.path)
                                     if (directory) folderUpload.launch(null) else uploadLauncher.launch(arrayOf("*/*"))
                                 }
@@ -546,7 +543,7 @@ fun LanFileClientScreen() {
                                 canMutate = state.canMutateCurrentFolder && item.path != "/",
                                 onRename = {
                                     pendingRenameItem = item
-                                    renameText = item.name
+                                    renameText = item.editableName
                                 },
                                 onDelete = { pendingDeleteItems = listOf(item) },
                                 onToggleSelection = { viewModel.toggleFileSelection(item) },
@@ -1075,14 +1072,14 @@ private fun BrowserPanel(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             OutlinedButton(
-                                enabled = state.canMutateCurrentFolder && !state.isLoading,
+                                enabled = state.canUpload && !state.isLoading,
                                 onClick = { onUpload(false) },
                             ) {
                                 Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("上传文件")
                             }
-                            OutlinedButton(enabled = state.canMutateCurrentFolder && !state.isLoading,
+                            OutlinedButton(enabled = state.canCreateFolder && !state.isLoading,
                                 onClick = { onUpload(true) }) { Text("上传文件夹") }
                             OutlinedButton(
                                 enabled = state.files.isNotEmpty(),
@@ -1097,31 +1094,31 @@ private fun BrowserPanel(
                                 Text("取消选择")
                             }
                             Button(
-                                enabled = selectedFileCount > 0 && !state.isLoading,
+                                enabled = selectedFileCount > 0 && state.canDownloadSelected && !state.isLoading,
                                 onClick = onDownloadSelected,
                             ) {
                                 Text("批量下载")
                             }
                             Button(
-                                enabled = selectedItemCount > 0 && !state.isLoading,
+                                enabled = selectedItemCount > 0 && state.canDownloadSelected && !state.isLoading,
                                 onClick = onDownloadSelectedZip,
                             ) {
                                 Text("打包 ZIP")
                             }
                             OutlinedButton(
-                                enabled = selectedFileCount > 0 && !state.isLoading,
+                                enabled = selectedFileCount > 0 && state.canDownloadSelected && !state.isLoading,
                                 onClick = onSaveSelectedAs,
                             ) {
                                 Text("批量另存为")
                             }
                             OutlinedButton(
-                                enabled = selectedItemCount > 0 && !state.isLoading,
+                                enabled = selectedItemCount > 0 && state.canDownloadSelected && !state.isLoading,
                                 onClick = onSaveSelectedZipAs,
                             ) {
                                 Text("另存 ZIP")
                             }
                             OutlinedButton(
-                                enabled = selectedItemCount > 0 && state.canMutateCurrentFolder &&
+                                enabled = selectedItemCount > 0 && state.canDeleteSelected &&
                                     state.selectedItems.none { it.path == "/" } && !state.isLoading,
                                 onClick = onDeleteSelected,
                             ) {
@@ -1465,6 +1462,7 @@ private fun FileRow(
                     )
                     DropdownMenuItem(
                         text = { Text("下载") },
+                        enabled = item.rights.download,
                         onClick = {
                             menuExpanded = false
                             onDownload()
@@ -1472,6 +1470,7 @@ private fun FileRow(
                     )
                     DropdownMenuItem(
                         text = { Text("另存为") },
+                        enabled = item.rights.download,
                         onClick = {
                             menuExpanded = false
                             onSaveAs()
@@ -1480,7 +1479,7 @@ private fun FileRow(
                 }
                 DropdownMenuItem(
                     text = { Text("重命名") },
-                    enabled = canMutate,
+                    enabled = canMutate && item.canRename,
                     onClick = {
                         menuExpanded = false
                         onRename()
@@ -1488,7 +1487,7 @@ private fun FileRow(
                 )
                 DropdownMenuItem(
                     text = { Text("删除", color = MaterialTheme.colorScheme.error) },
-                    enabled = canMutate,
+                    enabled = canMutate && item.rights.delete,
                     onClick = {
                         menuExpanded = false
                         onDelete()
@@ -1588,6 +1587,7 @@ private fun FileSortKey.label(): String {
 
 @Composable
 private fun PreviewDialog(
+    allowDownload: Boolean,
     preview: PreviewContent,
     onDownload: () -> Unit,
     onOpenSystem: () -> Unit,
@@ -1611,7 +1611,7 @@ private fun PreviewDialog(
                         }
                         if (preview.imageBase64.isBlank() && preview.streamUrl.isNotBlank()) {
                             Text(formatBytes(preview.size), style = MaterialTheme.typography.bodySmall)
-                            Button(onClick = onOpenSystem) { Text("系统预览原图") }
+                            Button(enabled = allowDownload, onClick = onOpenSystem) { Text("系统预览原图") }
                         } else if (imageBitmap == null) {
                             Text("图片预览失败")
                         } else {
@@ -1650,7 +1650,7 @@ private fun PreviewDialog(
                             if (preview.kind == PreviewKind.Pdf) {
                                 "PDF 可使用系统预览打开。"
                             } else {
-                                "Office 文件可调用系统应用预览或编辑。"
+                                "Office 文件使用系统应用打开本地副本。"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                         )
@@ -1659,14 +1659,14 @@ private fun PreviewDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Button(onClick = onOpenSystem) {
+                        Button(enabled = allowDownload, onClick = onOpenSystem) {
                             Text("系统预览")
                         }
                     }
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     if (preview.kind == PreviewKind.Video || preview.kind == PreviewKind.Audio) {
-                        TextButton(onClick = onDownload) { Text("加入下载队列") }
+                        TextButton(enabled = allowDownload, onClick = onDownload) { Text("加入下载队列") }
                     }
                     OutlinedButton(onClick = onDismiss) { Text("关闭") }
                 }
