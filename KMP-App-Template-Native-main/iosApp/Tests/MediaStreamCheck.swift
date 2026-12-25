@@ -49,12 +49,17 @@ struct MediaStreamCheck {
                 source.stop()
             }
             player.defaultRate = 1.5
-            player.play()
-            for _ in 0..<200 {
-                if player.timeControlStatus == .playing && player.currentTime().seconds > 0.05 { break }
-                try await Task.sleep(nanoseconds: 50_000_000)
+            @MainActor func playUntilClockAdvances() async throws {
+                let start = player.currentTime().seconds
+                player.play()
+                for _ in 0..<200 {
+                    if player.rate == 1.5 && player.timeControlStatus == .playing &&
+                        player.currentTime().seconds > (start.isFinite ? start : 0) + 0.05 { return }
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
+                throw MediaFailure("Sample clock did not advance at 1.5x")
             }
-            guard player.timeControlStatus == .playing else { throw MediaFailure("Sample failed to start") }
+            try await playUntilClockAdvances()
             let before = player.currentTime().seconds
             let id = player.beginExit { true }
             player.pause()
@@ -66,14 +71,14 @@ struct MediaStreamCheck {
             _ = player.beginExit { true }
             player.pause()
             precondition(player.rate == 0 && !player.isCurrentExit(id))
-            player.playImmediately(atRate: 1.5)
+            try await playUntilClockAdvances()
             _ = player.beginExit { true }
             player.rate = 0
-            precondition(player.rate == 1.5)
+            precondition(player.rate == 1.5, "Rate zero stopped the handoff clock")
             player.cancelExit()
             player.pause()
             precondition(player.rate == 0)
-            player.playImmediately(atRate: 1.5)
+            try await playUntilClockAdvances()
             _ = player.beginExit { false }
             player.pause()
             precondition(player.rate == 0)
