@@ -52,6 +52,12 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
     const ext = url.searchParams.get('path')?.match(/^\/样片 #1\+2\.([a-z0-9]+)$/)?.[1];
     if (ext === 'redirect') { res.setHeader('Location', '/api/ping'); return done(302); }
     if (ext === 'forbidden') return done(403);
+    // Retain the request until the client cancels it or its deadline expires.
+    if (ext === 'slow' && process.argv.includes('--apple')) {
+        console.log('slow pending');
+        res.on('close', () => console.log('slow closed'));
+        return;
+    }
     const file = samples.get(ext);
     if (!file) return done(404);
     const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');

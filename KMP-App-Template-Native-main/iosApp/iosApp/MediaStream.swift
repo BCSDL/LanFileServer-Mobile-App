@@ -376,7 +376,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     }
 }
 
-/// 预览行不持久化图片或配对凭据；最多同时运行两个媒体解码器。
+/// 限制 AVFoundation 取帧并发。静态图片用独立的 ImageIO 路径，不等待视频。
 private actor CoverQueue {
     static let shared = CoverQueue()
     private var active = 0
@@ -390,16 +390,48 @@ private actor CoverQueue {
     }
 }
 
+/// 一次封面读取只能完成一次。系统取消回调可能迟到或缺失，不能让它持有队列名额。
+private final class CoverAttempt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiter: CheckedContinuation<CGImage?, Never>?
+    private var finished = false
+
+    func wait(_ start: () -> Void) async -> CGImage? {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if finished {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+            start()
+        }
+    }
+
+    func finish(_ image: CGImage?) {
+        lock.lock()
+        finished = true
+        let pending = waiter
+        waiter = nil
+        lock.unlock()
+        pending?.resume(returning: image)
+    }
+}
+
 extension MediaStream {
     static func imageCover(data: Data) async throws -> CGImage? {
-        try await CoverQueue.shared.run { scaledCover(data) }
+        try Task.checkCancellation()
+        return scaledCover(data)
     }
 
     private static func scaledCover(_ data: Data) -> CGImage? {
         guard data.count <= 16 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 192
         ]
@@ -416,32 +448,56 @@ extension MediaStream {
         }
     }
 
-    static func cover(url: URL, fileName: String, token: String, fingerprint: String, video: Bool) async throws -> CGImage? {
+    static func cover(url: URL, fileName: String, token: String, fingerprint: String, video: Bool,
+                      timeout: Duration = .seconds(12)) async throws -> CGImage? {
         try await CoverQueue.shared.run {
             let stream = try MediaStream(url: url, fileName: fileName, token: token, fingerprint: fingerprint, coverOnly: true)
-            defer { stream.stop() }
-            return try await withTaskCancellationHandler {
-                if video {
-                    let generator = AVAssetImageGenerator(asset: stream.asset)
-                    generator.appliesPreferredTrackTransform = true
-                    generator.maximumSize = CGSize(width: 192, height: 192)
-                    var fallback: CGImage?
-                    for seconds in [0, 1, 3] {
-                        try Task.checkCancellation()
-                        let time = CMTime(seconds: Double(seconds), preferredTimescale: 600)
-                        guard let image = try? await generator.image(at: time).image else { continue }
-                        if fallback == nil { fallback = image }
-                        if !isDarkFrame(image) { return image }
-                    }
-                    return fallback
-                }
-                let fields = try await stream.asset.load(.commonMetadata)
-                guard let artwork = fields.first(where: { $0.commonKey == .commonKeyArtwork }),
-                      let data = try await artwork.load(.dataValue) else { return nil }
-                return scaledCover(data)
-            } onCancel: {
-                stream.asset.cancelLoading()
+            let generator = video ? AVAssetImageGenerator(asset: stream.asset) : nil
+            let attempt = CoverAttempt()
+            let deadline = Task {
+                do { try await Task.sleep(for: timeout) } catch { return }
+                attempt.finish(nil)
+            }
+            defer {
+                deadline.cancel()
                 stream.stop()
+                generator?.cancelAllCGImageGeneration()
+                stream.asset.cancelLoading()
+            }
+            return await withTaskCancellationHandler {
+                await attempt.wait {
+                    if let generator {
+                        generator.appliesPreferredTrackTransform = true
+                        generator.maximumSize = CGSize(width: 192, height: 192)
+                        requestFrame(generator, attempt: attempt, index: 0, fallback: nil)
+                    } else {
+                        Task {
+                            guard let fields = try? await stream.asset.load(.commonMetadata),
+                                  let artwork = fields.first(where: { $0.commonKey == .commonKeyArtwork }),
+                                  let data = try? await artwork.load(.dataValue) else {
+                                attempt.finish(nil)
+                                return
+                            }
+                            attempt.finish(scaledCover(data))
+                        }
+                    }
+                }
+            } onCancel: { attempt.finish(nil) }
+        }
+    }
+
+    private static func requestFrame(_ generator: AVAssetImageGenerator, attempt: CoverAttempt,
+                                     index: Int, fallback: CGImage?) {
+        let seconds = [0, 1, 3]
+        let time = CMTime(seconds: Double(seconds[index]), preferredTimescale: 600)
+        generator.generateCGImageAsynchronously(for: time) { [weak generator, weak attempt] image, _, error in
+            guard let attempt else { return }
+            if let image, !isDarkFrame(image) {
+                attempt.finish(image)
+            } else if error == nil, index + 1 < seconds.count, let generator {
+                requestFrame(generator, attempt: attempt, index: index + 1, fallback: fallback ?? image)
+            } else {
+                attempt.finish(fallback ?? image)
             }
         }
     }

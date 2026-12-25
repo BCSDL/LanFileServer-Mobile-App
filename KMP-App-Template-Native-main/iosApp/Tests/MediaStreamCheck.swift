@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import ImageIO
 
 /// 直接编译 App 的读取器，在 Mac 的 AVFoundation 上解码测试片，不使用客户文件。
 @main
@@ -53,6 +54,40 @@ struct MediaStreamCheck {
         try await Task.sleep(nanoseconds: 250_000_000)
         precondition(cancelled.player.currentItem == nil && cancelled.player.rate == 0)
         log("CLOSE DURING STARTUP PASS")
+        // Both AVFoundation slots are occupied. A PNG must still decode, and cancelling
+        // one request plus timing out the other must release the slots for MP4 and MOV.
+        let slow = URL(string: url + "slow")!
+        func blockedCover(_ timeout: Duration) -> Task<CGImage?, Never> {
+            Task {
+                try? await MediaStream.cover(url: slow, fileName: "slow.mp4",
+                    token: "sample-only", fingerprint: pin, video: true, timeout: timeout)
+            }
+        }
+        let cancelledCover = blockedCover(.seconds(10))
+        let timedCover = blockedCover(.seconds(2))
+        try await Task.sleep(for: .milliseconds(300))
+        let png = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil)!
+        let context = CGContext(data: nil, width: 720, height: 360, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+        precondition(CGImageDestinationFinalize(destination))
+        let imageStart = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<7 {
+            let cover = try await MediaStream.imageCover(data: png as Data)
+            precondition(cover?.width == 192 && cover?.height == 96)
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - imageStart
+        guard elapsed < 1.5 else { throw MediaFailure("Images blocked behind video covers") }
+        log("SEVEN PNG WHILE VIDEO BLOCKED PASS")
+        cancelledCover.cancel()
+        let first = await cancelledCover.value
+        log("THUMB CANCEL RETURNED")
+        let second = await timedCover.value
+        guard first == nil, second == nil, ProcessInfo.processInfo.systemUptime - imageStart < 3.5 else {
+            throw MediaFailure("Cover cancellation or timeout did not complete")
+        }
+        log("THUMB CANCEL / TIMEOUT / SEVEN PNG PASS")
         for ext in ["mp4", "mov", "cover", "mp3"] {
             let image = try await MediaStream.cover(
                 url: URL(string: url + ext)!, fileName: ext == "cover" ? "sample.mp3" : "sample." + ext,

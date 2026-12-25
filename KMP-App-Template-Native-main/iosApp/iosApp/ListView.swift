@@ -4,6 +4,7 @@ import Combine
 import UIKit
 import AVFoundation
 import ImageIO
+import OSLog
 import AVKit
 import QuickLook
 import PDFKit
@@ -118,7 +119,7 @@ struct ListView: View {
     @State private var exportBatch: ExportBatch?
     @State private var exportTempDirectory: URL?
     @State private var isPreparingExport = false
-    @State private var covers = RowCovers()
+    @StateObject private var covers = RowCovers()
 
     var body: some View {
         let state = viewModel.state
@@ -201,8 +202,9 @@ struct ListView: View {
                 .padding()
             }
             .environmentObject(covers)
-            .onChange(of: state.selectedServerId) { _ in covers = RowCovers() }
-            .onChange(of: state.files) { _ in covers = RowCovers() }
+            .onChange(of: state.selectedServer) { _ in covers.reset() }
+            .onChange(of: state.breadcrumbs) { _ in covers.reset() }
+            .onChange(of: state.files) { files in covers.retainVisible(files) }
             .navigationTitle("LanFileServer")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: state.activeDownloadCount) { count in
@@ -236,34 +238,7 @@ struct ListView: View {
                 )
             ) {
                 if let preview = viewModel.state.preview {
-                    let rights = state.files.first(where: { $0.rootId == preview.rootId && $0.path == preview.path })?.rights
-                    Group {
-                        if preview.kind.name == "Image" {
-                            let item = state.files.first { $0.rootId == preview.rootId && $0.path == preview.path }
-                            let next = viewModel.adjacentPhoto(step: 1)
-                            PhotoViewer(preview: preview, previous: viewModel.adjacentPhoto(step: -1), next: next,
-                                           move: { viewModel.previewFile(item: $0) }, close: viewModel.closePreview,
-                                           placeholder: item.flatMap { covers.get($0) })
-                                .task(id: next) {
-                                    guard let next, !state.protectedView, next.size <= 6_291_456,
-                                          covers.get(next) == nil else { return }
-                                    do {
-                                        try await Task.sleep(nanoseconds: 500_000_000)
-                                        guard let result = try await viewModel.rowThumbnail(item: next),
-                                              let data = CoverBridge().data(preview: result),
-                                              let image = try await MediaStream.imageCover(data: data),
-                                              !Task.isCancelled else { return }
-                                        covers.put(UIImage(cgImage: image), next)
-                                    } catch { return }
-                                }
-                        } else if preview.kind.name != "Video" {
-                            PreviewSheet(preview: preview,
-                                         allowExternal: rights?.download == true && rights?.requireApproval == false && !state.protectedView,
-                                         onClose: viewModel.closePreview)
-                        }
-                    }
-                        .modifier(ScreenProtection(enabled: state.protectedView, viewer: state.viewerLabel))
-                        .preferredColorScheme(state.themeMode.colorScheme)
+                    previewContent(preview, state: state)
                 }
             }
             .fileImporter(
@@ -330,7 +305,10 @@ struct ListView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(action: viewModel.loadCurrentFolder) {
+                    Button {
+                        viewModel.loadCurrentFolder()
+                        covers.retryMissing()
+                    } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .disabled(state.selectedServerId == nil || state.isLoading)
@@ -345,6 +323,44 @@ struct ListView: View {
         }
         .preferredColorScheme(state.themeMode.colorScheme)
         .modifier(ScreenProtection(enabled: state.protectedView, viewer: state.viewerLabel))
+    }
+
+    @ViewBuilder
+    private func previewContent(_ preview: PreviewContent, state: LanClientUiState) -> some View {
+        let item = state.files.first { $0.rootId == preview.rootId && $0.path == preview.path }
+        let rights = item?.rights
+        Group {
+            if preview.kind.name == "Image" {
+                let next = viewModel.adjacentPhoto(step: 1)
+                PhotoViewer(preview: preview, previous: viewModel.adjacentPhoto(step: -1), next: next,
+                            move: { viewModel.previewFile(item: $0) }, close: viewModel.closePreview,
+                            placeholder: item.flatMap { covers.get($0) })
+                    .task(id: next) {
+                        if let next, !state.protectedView { await prefetchPhoto(next) }
+                    }
+            } else if preview.kind.name != "Video" {
+                PreviewSheet(preview: preview,
+                             allowExternal: rights?.download == true && rights?.requireApproval == false && !state.protectedView,
+                             onClose: viewModel.closePreview)
+            }
+        }
+        .modifier(ScreenProtection(enabled: state.protectedView, viewer: state.viewerLabel))
+        .preferredColorScheme(state.themeMode.colorScheme)
+    }
+
+    @MainActor
+    private func prefetchPhoto(_ next: FileItem) async {
+        guard next.size <= 6_291_456, next.rights.preview, covers.get(next) == nil else { return }
+        let revision = covers.revision
+        do {
+            try await Task.sleep(nanoseconds: 500_000_000)
+            guard let result = try await viewModel.rowThumbnail(item: next),
+                  let data = CoverBridge().data(preview: result),
+                  let image = try await MediaStream.imageCover(data: data),
+                  !Task.isCancelled, revision == covers.revision,
+                  !viewModel.state.protectedView, viewModel.state.files.contains(next) else { return }
+            covers.put(UIImage(cgImage: image), next)
+        } catch { return }
     }
 
     private func prepareBatchExport(files: [FileItem], server: PairedServer) {
@@ -1041,6 +1057,7 @@ private struct FileThumb: View {
     let load: () async -> PreviewContent?
     @State private var thumbnail: UIImage?
     @State private var kind: String?
+    private static let log = Logger(subsystem: "LanFileServer", category: "Thumbnail")
 
     var body: some View {
         ZStack {
@@ -1048,7 +1065,7 @@ private struct FileThumb: View {
                 .fill(Color(.tertiarySystemBackground))
                 .frame(width: 48, height: 48)
 
-            if let image = thumbnail {
+            if item.rights.preview, let image = thumbnail {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -1068,28 +1085,41 @@ private struct FileThumb: View {
         }
         .frame(width: 48, height: 48)
         .accessibilityHidden(true)
-        .task {
-            guard item.type != "folder", item.rights.preview, thumbnail == nil else { return }
-            if let image = covers.get(item) {
-                thumbnail = image
-                return
-            }
-            do { try await Task.sleep(nanoseconds: 130_000_000) } catch { return }
-            guard let source = await load(), !Task.isCancelled else { return }
-            kind = source.kind.name
-            if source.kind.name == "Image",
-               let data = CoverBridge().data(preview: source),
-               let frame = try? await MediaStream.imageCover(data: data), !Task.isCancelled {
-                thumbnail = UIImage(cgImage: frame)
-            } else if (kind == "Video" || kind == "Audio"), let url = URL(string: source.streamUrl),
-                      let frame = try? await MediaStream.cover(url: url, fileName: source.fileName,
-                        token: source.bearerToken, fingerprint: source.certificateFingerprint,
-                        video: source.kind.name == "Video"), !Task.isCancelled {
-                thumbnail = UIImage(cgImage: frame)
-            }
-            if let thumbnail, !Task.isCancelled { covers.put(thumbnail, item) }
+        .task(id: covers.revision) { await loadCover() }
+    }
+
+    @MainActor
+    private func loadCover() async {
+        guard item.type != "folder", item.rights.preview else { thumbnail = nil; return }
+        if let cached = covers.entry(item) {
+            kind = cached.kind
+            thumbnail = cached.image
+            return
         }
-        .onDisappear { thumbnail = nil }
+        let revision = covers.revision
+        do { try await Task.sleep(nanoseconds: 130_000_000) } catch { return }
+        guard let source = await load() else {
+            if !Task.isCancelled { Self.log.info("LFS-THUMB no-source") }
+            return
+        }
+        guard !Task.isCancelled, revision == covers.revision else { return }
+        let type = source.kind.name
+        kind = type
+        let frame: CGImage?
+        if type == "Image", let data = CoverBridge().data(preview: source) {
+            Self.log.info("LFS-THUMB image-data")
+            frame = try? await MediaStream.imageCover(data: data)
+        } else if (type == "Video" || type == "Audio"), let url = URL(string: source.streamUrl) {
+            Self.log.info("LFS-THUMB media-source")
+            frame = try? await MediaStream.cover(url: url, fileName: source.fileName,
+                token: source.bearerToken, fingerprint: source.certificateFingerprint, video: type == "Video")
+        } else { return }
+        guard !Task.isCancelled, revision == covers.revision else { return }
+        guard let frame else { Self.log.info("LFS-THUMB decode-miss"); return }
+        let image = UIImage(cgImage: frame)
+        covers.put(image, item, kind: type)
+        thumbnail = image
+        Self.log.info("LFS-THUMB ready")
     }
 
     private var symbol: String {
@@ -1376,15 +1406,35 @@ private struct PhotoViewer: View {
 }
 
 private final class RowCovers: ObservableObject {
-    private let images = NSCache<FileItem, UIImage>()
+    final class Entry {
+        let image: UIImage
+        let kind: String
+        init(_ image: UIImage, _ kind: String) { self.image = image; self.kind = kind }
+    }
+    @Published private(set) var revision = 0
+    private let images = NSCache<FileItem, Entry>()
+    private var visible = Set<FileItem>()
     init() {
         images.countLimit = 72
         images.totalCostLimit = 12 * 1024 * 1024
     }
-    func get(_ item: FileItem) -> UIImage? { item.rights.preview ? images.object(forKey: item) : nil }
-    func put(_ image: UIImage, _ item: FileItem) {
+    func reset() {
+        images.removeAllObjects()
+        visible.removeAll()
+        retryMissing()
+    }
+    func retryMissing() { revision &+= 1 }
+    func retainVisible(_ files: [FileItem]) {
+        let allowed = Set(files.filter { $0.rights.preview })
+        for item in visible.subtracting(allowed) { images.removeObject(forKey: item) }
+        visible = allowed
+    }
+    func entry(_ item: FileItem) -> Entry? { item.rights.preview ? images.object(forKey: item) : nil }
+    func get(_ item: FileItem) -> UIImage? { entry(item)?.image }
+    func put(_ image: UIImage, _ item: FileItem, kind: String = "Image") {
         guard item.rights.preview else { return }
-        images.setObject(image, forKey: item, cost: Int(image.size.width * image.size.height) * 4)
+        visible.insert(item)
+        images.setObject(Entry(image, kind), forKey: item, cost: Int(image.size.width * image.size.height) * 4)
     }
 }
 
