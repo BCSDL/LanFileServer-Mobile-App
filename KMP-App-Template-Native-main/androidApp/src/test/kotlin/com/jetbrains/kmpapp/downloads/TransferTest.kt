@@ -56,10 +56,33 @@ class TransferTest {
     private fun run(input: Transfer = task, reply: (Request) -> Response): Long {
         val client = OkHttpClient.Builder().addInterceptor {
             requests += it.request()
-            assertEquals(input.id, it.request().header("X-Transfer-Id"))
+            val approval = it.request().url.encodedPath == "/api/download-requests"
+            assertEquals(if (approval) null else input.id, it.request().header("X-Transfer-Id"))
             reply(it.request())
         }.build()
         return TransferEngine(client, server).fetch(input, part, {}, {}, {})
+    }
+
+    @Test fun approvedResumeRequiresTicketForBothHeadAndGet() {
+        val limited = task.copy(items = listOf(item.copy(rights = item.rights.copy(requireApproval = true))))
+        val size = run(limited) { req ->
+            assertEquals(item.path, req.url.queryParameter("path"))
+            val header = req.header("X-LFS-Approval")
+            if (requests.size == 1) {
+                assertEquals("/api/download-requests", req.url.encodedPath)
+                assertEquals(null, header)
+                response(req, 202).newBuilder().header("X-LFS-Approval", "ticket").build()
+            } else {
+                assertEquals("ticket", header)
+                when (req.method) {
+                    "POST" -> response(req, 204)
+                    "HEAD" -> response(req, 200)
+                    else -> response(req, 206, "def")
+                }
+            }
+        }
+        assertEquals(listOf("POST", "POST", "HEAD", "GET"), requests.map { it.method })
+        assertEquals(6L, size)
     }
 
     @Test fun resumeChecksDiskLengthAndEncodedPath() {

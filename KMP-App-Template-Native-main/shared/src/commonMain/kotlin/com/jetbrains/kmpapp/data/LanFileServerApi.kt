@@ -116,8 +116,30 @@ class LanFileServerApi(
         }
     }
 
+    private suspend fun requestApproval(server: PairedServer, item: FileItem): String? {
+        if (!item.rights.requireApproval) return null
+        var ticket: String? = null
+        repeat(151) {
+            val result = paired(server).post(server.baseUrl() + "/api/download-requests") {
+                header(HttpHeaders.Authorization, "Bearer " + server.token)
+                parameter("rootId", item.rootId)
+                parameter("path", item.path)
+                ticket?.let { header("X-LFS-Approval", it) }
+            }
+            when (result.status.value) {
+                204 -> return checkNotNull(ticket)
+                202 -> ticket = checkNotNull(result.headers["X-LFS-Approval"])
+                401 -> throw LanApiException(401, "配对已失效")
+                403 -> throw LanApiException(403, "下载未获批准")
+                else -> error("审批已过期或文件已改变，请刷新后重试")
+            }
+            kotlinx.coroutines.delay(2000)
+        }
+        error("等待下载审批超时")
+    }
+
     private suspend fun verify(
-        server: PairedServer, item: FileItem, headers: Headers, hash: suspend () -> String,
+        server: PairedServer, item: FileItem, headers: Headers, ticket: String?, hash: suspend () -> String,
     ) {
         // 旧服务没有声明校验；一旦声明，任何异常都不能降级成成功。
         val method = headers["X-LFS-Verify"] ?: return
@@ -127,6 +149,7 @@ class LanFileServerApi(
         val result = paired(server).post("${server.baseUrl()}/api/download/verify") {
             transfer(server, item)
             timeout { requestTimeoutMillis = 320_000; socketTimeoutMillis = 315_000 }
+            ticket?.let { header("X-LFS-Approval", it) }
             header(HttpHeaders.IfMatch, tag)
             header("X-Content-SHA256", digest)
         }
@@ -142,12 +165,15 @@ class LanFileServerApi(
 
     /** 由调用方管理私有暂存文件；仅在完整读取并通过协商校验后才能移至目标目录。 */
     suspend fun downloadTo(server: PairedServer, items: List<FileItem>, zip: Boolean, stage: String): Long {
+        require(!zip || items.none { it.rights.requireApproval }) { "需审批的文件请逐个下载" }
+        val ticket = if (!zip) requestApproval(server, items.single()) else null
         val request = if (zip) paired(server).preparePost("${server.baseUrl()}/api/download-zip") {
             transfer(server)
             contentType(ContentType.Application.Json)
             setBody(BatchFileRequest(items.map { FileSelection(it.rootId, it.path) }))
         } else paired(server).prepareGet("${server.baseUrl()}/api/download") {
             transfer(server, items.single())
+            ticket?.let { header("X-LFS-Approval", it) }
         }
         var count = 0L
         val headers = request.execute { response ->
@@ -166,7 +192,7 @@ class LanFileServerApi(
             checkLength(response.headers, count)
             response.headers
         }
-        if (!zip) verify(server, items.single(), headers) { hashFile(stage) }
+        if (!zip) verify(server, items.single(), headers, ticket) { hashFile(stage) }
         return count
     }
 
@@ -175,11 +201,15 @@ class LanFileServerApi(
     }
 
     suspend fun download(server: PairedServer, item: FileItem): ByteArray {
-        val response = paired(server).get("${server.baseUrl()}/api/download") { transfer(server, item) }
+        val ticket = requestApproval(server, item)
+        val response = paired(server).get(server.baseUrl() + "/api/download") {
+            transfer(server, item)
+            ticket?.let { header("X-LFS-Approval", it) }
+        }
         if (response.status.value != 200) response.throwApiException("下载失败")
         val bytes = response.bodyAsBytes()
         checkLength(response.headers, bytes.size.toLong())
-        verify(server, item, response.headers) {
+        verify(server, item, response.headers, ticket) {
             withContext(Dispatchers.Default) { transferSha256 { feed -> if (bytes.isNotEmpty()) feed(bytes, bytes.size) } }
         }
         return bytes

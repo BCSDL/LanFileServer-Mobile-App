@@ -80,6 +80,9 @@ data class FileRights(
     val renameFile: Boolean = false,
     val renameFolder: Boolean = false,
     val overwrite: Boolean = false,
+    val requireApproval: Boolean = false,
+    val protectScreen: Boolean = false,
+    val watermark: String = "",
 )
 
 @Serializable
@@ -362,6 +365,9 @@ data class LanClientUiState(
     val canCreateFolder: Boolean get() = canUpload && breadcrumbs.last().rights.createFolder
     val canDeleteSelected: Boolean get() = canMutateCurrentFolder && selectedItems.isNotEmpty() &&
         selectedItems.all { it.path != "/" && it.rights.delete }
+    val canDownloadZip: Boolean get() = canDownloadSelected && selectedItems.none { it.rights.requireApproval }
+    val protectedView: Boolean get() = files.any { it.rights.protectScreen }
+    val viewerLabel: String get() = files.firstOrNull { it.rights.protectScreen }?.rights?.watermark.orEmpty()
     val canDownloadSelected: Boolean get() = selectedItems.all { it.rights.download }
 
     val selectedItems: List<FileItem>

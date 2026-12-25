@@ -123,6 +123,28 @@ internal class TransferEngine(
         }
     }
 
+    private fun awaitApproval(base: Request, register: (Call) -> Unit): String {
+        val path = base.url.newBuilder().encodedPath("/api/download-requests").build()
+        val request = base.newBuilder().url(path).post(ByteArray(0).toRequestBody())
+            .removeHeader("X-Transfer-Id")
+        repeat(151) {
+            val call = client.newCall(request.build())
+            register(call)
+            call.execute().use { response ->
+                when (response.code) {
+                    204 -> return checkNotNull(request.build().header("X-LFS-Approval"))
+                    202 -> request.header("X-LFS-Approval", checkNotNull(response.header("X-LFS-Approval")))
+                    401 -> throw LanApiException(401, "配对已失效")
+                    403 -> throw LanApiException(403, "下载未获批准")
+                    else -> throw LanApiException(response.code, "审批已过期或文件已改变，请刷新后重试")
+                }
+            }
+            Thread.sleep(2000)
+            if (call.isCanceled()) throw InterruptedTask()
+        }
+        throw IOException("等待下载审批超时")
+    }
+
     fun fetch(
         task: Transfer,
         file: File,
@@ -144,6 +166,10 @@ internal class TransferEngine(
             url.addQueryParameter("rootId", item.rootId).addQueryParameter("path", item.path)
         }
         request.url(url.build())
+        if (task.items.any { it.rights.requireApproval }) {
+            require(!task.zip) { "需审批的文件请逐个下载" }
+            request.header("X-LFS-Approval", awaitApproval(request.build(), register))
+        }
         var required = task.verifyDownload
         fun negotiate(method: String?, tag: String?) {
             if (method == null && !required) return

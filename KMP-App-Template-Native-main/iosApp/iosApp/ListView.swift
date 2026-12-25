@@ -9,6 +9,35 @@ import UniformTypeIdentifiers
 import KMPObservableViewModelSwiftUI
 import Shared
 
+private struct ScreenProtection: ViewModifier {
+    let enabled: Bool
+    let viewer: String
+    @Environment(\.scenePhase) private var phase
+    @State private var captured = UIScreen.main.isCaptured
+
+    func body(content: Content) -> some View {
+        let covered = enabled && (captured || phase != .active)
+        content
+            .opacity(covered ? 0 : 1)
+            .allowsHitTesting(!covered)
+            .overlay {
+                if covered {
+                    Color(uiColor: .systemBackground).ignoresSafeArea()
+                        .overlay(Label("已隐藏受保护内容", systemImage: "lock.fill"))
+                } else if enabled {
+                    TimelineView(.periodic(from: .now, by: 10)) { context in
+                        Text(viewer + " · " + context.date.formatted())
+                            .font(.caption).padding(5).foregroundStyle(.white)
+                            .background(Color.black.opacity(0.45))
+                    }.allowsHitTesting(false)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
+                captured = UIScreen.main.isCaptured
+            }
+    }
+}
+
 struct ListView: View {
     @StateViewModel
     var viewModel = LanFileClientViewModel(
@@ -192,6 +221,7 @@ struct ListView: View {
             ) {
                 if let preview = viewModel.state.preview {
                     PreviewSheet(preview: preview, onClose: viewModel.closePreview)
+                        .modifier(ScreenProtection(enabled: state.protectedView, viewer: state.viewerLabel))
                         .preferredColorScheme(state.themeMode.colorScheme)
                 }
             }
@@ -267,6 +297,7 @@ struct ListView: View {
             }
         }
         .preferredColorScheme(state.themeMode.colorScheme)
+        .modifier(ScreenProtection(enabled: state.protectedView, viewer: state.viewerLabel))
     }
 
     private func prepareBatchExport(files: [FileItem], server: PairedServer) {
@@ -765,7 +796,7 @@ private struct SelectionPanel: View {
                     .disabled(!state.canDownloadSelected || state.selectedFiles.isEmpty || state.isLoading)
                 Button("打包 ZIP", action: onDownloadZip)
                     .buttonStyle(.borderedProminent)
-                    .disabled(!state.canDownloadSelected || state.selectedItems.isEmpty || state.isLoading)
+                    .disabled(!state.canDownloadZip || state.selectedItems.isEmpty || state.isLoading)
                 Button("批量另存为", action: onSaveSelectedAs)
                     .buttonStyle(.bordered)
                     .disabled(!state.canDownloadSelected || state.selectedFiles.isEmpty || state.isLoading || isPreparingExport)
@@ -844,7 +875,7 @@ private struct FileRow: View {
                     }
                         .disabled(!canPreview)
                     Button(action: onDownload) {
-                        Label("下载", systemImage: "arrow.down.circle")
+                        Label(item.rights.requireApproval ? "申请下载" : "下载", systemImage: "arrow.down.circle")
                     }.disabled(!item.rights.download)
                 }
                 Divider()
@@ -949,6 +980,9 @@ private struct DownloadPanel: View {
 
     var body: some View {
         SectionCard(title: "下载") {
+            if state.downloadQueue.contains(where: { $0.items.contains(where: { $0.rights.requireApproval }) }) {
+                Text("受限下载需管理员逐项批准，最长等待 5 分钟").font(.caption)
+            }
             Text(state.activeDownloadCount > 0 ? "队列中 \(state.activeDownloadCount) 个任务" : "队列空闲")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1168,6 +1202,7 @@ private struct AuthenticatedDocumentPreview: View {
                     destinationDirectory: directory
                 )
                 try Task.checkCancellation()
+                try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: downloaded.path)
                 guard QLPreviewController.canPreview(downloaded as NSURL) else {
                     throw mobileError("此设备不支持该格式")
                 }

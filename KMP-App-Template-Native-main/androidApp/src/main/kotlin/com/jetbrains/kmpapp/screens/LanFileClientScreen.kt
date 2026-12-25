@@ -164,6 +164,13 @@ fun LanFileClientScreen() {
     val queueError by queue.error.collectAsStateWithLifecycle()
     LaunchedEffect(queueError) { queueError?.let(viewModel::reportError) }
     val activity = LocalActivity.current as? MainActivity
+    DisposableEffect(activity, state.protectedView) {
+        val window = activity?.window
+        val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        val add = state.protectedView && ((window?.attributes?.flags ?: 0) and flag) == 0
+        if (add) window?.addFlags(flag)
+        onDispose { if (add) window?.clearFlags(flag) }
+    }
     var showDownloads by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(activity?.openDownloads) {
         if (activity?.openDownloads == true) {
@@ -237,6 +244,9 @@ fun LanFileClientScreen() {
     fun download(items: List<FileItem>, zip: Boolean = false, saveAs: Boolean = false, tree: Boolean = false) {
         val serverId = state.selectedServerId ?: return
         if (items.isEmpty() || items.any { !it.rights.download }) return
+        if (items.any { it.rights.requireApproval }) {
+            Toast.makeText(context, "文件开始下载前需管理员批准，最长等待 5 分钟", Toast.LENGTH_LONG).show()
+        }
         val task = Transfer("", serverId, items, zip, tree = tree)
         if (saveAs) {
             picker.pending = task
@@ -361,6 +371,7 @@ fun LanFileClientScreen() {
         state.preview?.let { preview ->
             val previewItem = state.files.firstOrNull { it.path == preview.path && it.rootId == preview.rootId } ?: return@let
             PreviewDialog(
+                viewer = state.viewerLabel,
                 allowDownload = previewItem.rights.download,
                 preview = preview,
                 onDownload = {
@@ -583,6 +594,23 @@ fun LanFileClientScreen() {
                 }
             }
         }
+        ViewerMark(state.viewerLabel)
+    }
+}
+
+@Composable
+private fun ViewerMark(viewer: String) {
+    if (viewer.isBlank()) return
+    var clock by remember { mutableStateOf("") }
+    LaunchedEffect(viewer) {
+        while (true) {
+            clock = java.text.DateFormat.getDateTimeInstance().format(java.util.Date())
+            kotlinx.coroutines.delay(10000)
+        }
+    }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text(viewer + " · " + clock, color = Color.White, maxLines = 2,
+            modifier = Modifier.background(Color.Black.copy(alpha = .45f)).padding(4.dp))
     }
 }
 
@@ -1130,7 +1158,7 @@ private fun BrowserPanel(
                                 Text("批量下载")
                             }
                             Button(
-                                enabled = selectedItemCount > 0 && state.canDownloadSelected && !state.isLoading,
+                                enabled = selectedItemCount > 0 && state.canDownloadZip && !state.isLoading,
                                 onClick = onDownloadSelectedZip,
                             ) {
                                 Text("打包 ZIP")
@@ -1142,7 +1170,7 @@ private fun BrowserPanel(
                                 Text("批量另存为")
                             }
                             OutlinedButton(
-                                enabled = selectedItemCount > 0 && state.canDownloadSelected && !state.isLoading,
+                                enabled = selectedItemCount > 0 && state.canDownloadZip && !state.isLoading,
                                 onClick = onSaveSelectedZipAs,
                             ) {
                                 Text("另存 ZIP")
@@ -1491,7 +1519,7 @@ private fun FileRow(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("下载") },
+                        text = { Text(if (item.rights.requireApproval) "申请下载" else "下载") },
                         enabled = item.rights.download,
                         onClick = {
                             menuExpanded = false
@@ -1617,6 +1645,7 @@ private fun FileSortKey.label(): String {
 
 @Composable
 private fun PreviewDialog(
+    viewer: String,
     allowDownload: Boolean,
     preview: PreviewContent,
     onDownload: () -> Unit,
@@ -1624,7 +1653,8 @@ private fun PreviewDialog(
     onDismiss: () -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss) {
-        Card(shape = RoundedCornerShape(8.dp)) {
+        Box {
+            Card(shape = RoundedCornerShape(8.dp)) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1676,6 +1706,8 @@ private fun PreviewDialog(
                     OutlinedButton(onClick = onDismiss) { Text("关闭") }
                 }
             }
+        }
+            ViewerMark(viewer)
         }
     }
 }
