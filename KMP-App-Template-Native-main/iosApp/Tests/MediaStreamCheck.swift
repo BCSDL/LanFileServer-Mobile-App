@@ -158,6 +158,12 @@ struct MediaStreamCheck {
         spans.add(16, 4)
         precondition(!spans.contains(14) && spans.contains(16))
         let block = MediaReadPlan.block
+        var nearby = MediaReadPlan(memory: 4_100_000_000)
+        for i: Int64 in [0, 2, 21, 22, 23, 24, 3, 4, 25] { nearby.visit(i * block) }
+        precondition(nearby.heads == [25 * block, 4 * block])
+        precondition(nearby.protects(3 * block) && nearby.protects(24 * block))
+        nearby.visit(13 * block)
+        precondition(Set(nearby.heads) == Set([25 * block, 13 * block]))
         var plan = MediaReadPlan(memory: 4_100_000_000)
         precondition(plan.slots == 8)
         plan.visit(0)

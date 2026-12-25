@@ -332,7 +332,9 @@ struct MediaReadPlan {
         if refetch { revisiting = true }
         if heads.first == start { return }
         let closest = heads.indices.min { abs(heads[$0] - start) < abs(heads[$1] - start) }
-        if let i = closest, abs(heads[i] - start) <= 20 * Self.block {
+        // 回读可能跨几十 MiB；向前顺读则只会走到当前窗口或紧邻窗口。
+        // 不能用回读容差吞掉另一条轨的起点，否则旧前沿会在两轨切换时被反复淘汰。
+        if let i = closest, (-(20 * Self.block)...(2 * Self.block)).contains(start - heads[i]) {
             let previous = heads.remove(at: i)
             heads.insert(max(previous, start), at: 0)
         } else {
