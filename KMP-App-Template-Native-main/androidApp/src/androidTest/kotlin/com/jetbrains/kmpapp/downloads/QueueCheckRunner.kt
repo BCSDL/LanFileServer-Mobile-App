@@ -32,6 +32,15 @@ class QueueCheckRunner : Instrumentation() {
         start()
     }
 
+    private val rotation = RotationCheck()
+
+    override fun callActivityOnCreate(activity: Activity, icicle: Bundle?) {
+        super.callActivityOnCreate(activity, icicle)
+        if (media == "rotation" && activity is com.jetbrains.kmpapp.MainActivity) {
+            rotation.show(activity, requireNotNull(expectedPin))
+        }
+    }
+
     override fun onStart() {
         val report = Bundle()
         try {
@@ -52,8 +61,8 @@ class QueueCheckRunner : Instrumentation() {
                 finish(Activity.RESULT_OK, report)
                 return
             }
-            if (media == "true") {
-                val summary = checkMedia(requireNotNull(expectedPin))
+            if (media == "true" || media == "rotation") {
+                val summary = if (media == "rotation") rotation.run(this) else checkMedia(requireNotNull(expectedPin))
                 report.putString("stream", summary)
                 finish(Activity.RESULT_OK, report)
                 return

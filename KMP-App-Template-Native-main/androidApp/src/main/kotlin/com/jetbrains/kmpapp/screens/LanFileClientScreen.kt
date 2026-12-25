@@ -22,8 +22,6 @@ import android.os.Build
 import android.os.Environment
 import android.widget.Toast
 import androidx.compose.runtime.DisposableEffect
-import androidx.media3.common.Player
-import androidx.media3.common.PlaybackException
 import androidx.media3.ui.PlayerView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -164,6 +162,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 fun LanFileClientScreen() {
     val viewModel: LanFileClientViewModel = koinViewModel()
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val playback = androidx.lifecycle.viewmodel.compose.viewModel<PlaybackSession>()
+    val previewItem = state.preview?.let { preview ->
+        state.files.firstOrNull { it.path == preview.path && it.rootId == preview.rootId }
+    }
+    // A file may disappear while the previous Activity is being replaced.
+    val kind = state.preview?.kind
+    LaunchedEffect(kind, previewItem) {
+        if (previewItem == null || (kind != PreviewKind.Video && kind != PreviewKind.Audio)) playback.close()
+    }
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
         viewModel.checkUpdates(false)
     }
@@ -404,7 +411,7 @@ fun LanFileClientScreen() {
         }
 
         state.preview?.let { preview ->
-            val previewItem = state.files.firstOrNull { it.path == preview.path && it.rootId == preview.rootId } ?: return@let
+            if (previewItem == null) return@let
             if (preview.kind == PreviewKind.Image || preview.kind == PreviewKind.Video) {
                 val next = viewModel.adjacentPhoto(1)
                 val previous = viewModel.adjacentPhoto(-1)
@@ -1856,7 +1863,7 @@ private fun PreviewDialog(
 }
 
 @Composable
-private fun MediaWindow(
+internal fun MediaWindow(
     preview: PreviewContent, viewer: String, placeholder: ImageBitmap?, previous: Boolean, next: Boolean,
     onStep: (Int) -> Unit, onDownload: (() -> Unit)?, onDismiss: () -> Unit,
 ) {
@@ -1901,12 +1908,6 @@ private fun MediaWindow(
     }
 }
 
-private class PlaybackBookmark {
-    var position = 0L
-    var playing = true
-    var speed = 1f
-}
-
 @Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private fun StreamPlayer(
@@ -1915,63 +1916,26 @@ private fun StreamPlayer(
     immersive: Boolean = false,
 ) {
     val context = LocalContext.current
-    var attempt by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
-    val bookmark = rememberSaveable(preview, saver = androidx.compose.runtime.saveable.listSaver(
-        save = { value: PlaybackBookmark -> listOf(value.position, value.playing, value.speed) },
-        restore = { saved -> PlaybackBookmark().apply {
-            position = saved[0] as Long; playing = saved[1] as Boolean; speed = saved[2] as Float
-        } },
-    )) { PlaybackBookmark() }
-    var software by remember(preview) { mutableStateOf(false) }
-    val result = remember(preview, attempt, software) { runCatching { createStreamPlayer(context, preview, software) } }
-    val player = result.getOrNull()
-    var failure by remember(result, attempt) { mutableStateOf(result.exceptionOrNull()?.let { playbackMessage(it) }) }
-    var waiting by remember(player) { mutableStateOf(true) }
-    DisposableEffect(player) {
-        val listener = object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                failure = playbackMessage(error)
-            }
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                waiting = playbackState == Player.STATE_BUFFERING
-            }
-            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
-                if (listOf(androidx.media3.common.C.TRACK_TYPE_VIDEO, androidx.media3.common.C.TRACK_TYPE_AUDIO)
-                        .any { tracks.containsType(it) && !tracks.isTypeSelected(it) }) {
-                    failure = "此设备无法解码原件"
-                    player?.stop()
-                }
-            }
-        }
-        player?.apply {
-            addListener(listener)
-            if (bookmark.position > 0) seekTo(bookmark.position)
-            setPlaybackSpeed(bookmark.speed)
-            playWhenReady = bookmark.playing
-            prepare()
-        }
+    val activity = LocalActivity.current
+    val session = androidx.lifecycle.viewmodel.compose.viewModel<PlaybackSession>()
+    DisposableEffect(session, preview, activity) {
+        session.attach(context, preview)
         onDispose {
-            if (player != null && player.playbackState != Player.STATE_IDLE) {
-                bookmark.position = player.currentPosition.coerceAtLeast(0)
-                bookmark.playing = player.playWhenReady
-                bookmark.speed = player.playbackParameters.speed
-            }
-            player?.removeListener(listener)
-            player?.release()
+            if (activity?.isChangingConfigurations != true) session.close()
         }
     }
+    val player = session.player
+    val waiting = session.waiting
+    val failure = session.failure
     LaunchedEffect(player, waiting, failure) {
         if (player != null && waiting && failure == null) {
-            kotlinx.coroutines.delay(20000L)
-            if (player.playbackState == Player.STATE_BUFFERING) {
-                failure = "缓冲超时，请检查局域网连接"
-                player.stop()
-            }
+            delay(20000L)
+            session.checkTimeout(player)
         }
     }
     Column(modifier) {
         if (!immersive) Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = software, onCheckedChange = { software = it })
+            Checkbox(checked = session.software, onCheckedChange = { session.restart(context, it) })
             Text("优先本机软解", style = MaterialTheme.typography.labelSmall)
         }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -1979,7 +1943,7 @@ private fun StreamPlayer(
         if (message != null) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text(message, style = MaterialTheme.typography.bodyMedium)
-                Button(onClick = { attempt++ }) { Text("重试") }
+                Button(onClick = { session.restart(context) }) { Text("重试") }
             }
         } else if (player != null) {
             AndroidView(
@@ -1989,6 +1953,7 @@ private fun StreamPlayer(
                         if (preview.kind == PreviewKind.Audio) controllerShowTimeoutMs = 0
                     }
                 },
+                onRelease = { it.player = null },
                 update = { it.player = player },
             )
             if (waiting) CircularProgressIndicator()
