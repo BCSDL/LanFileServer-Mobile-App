@@ -35,6 +35,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -178,6 +179,20 @@ fun LanFileClientScreen() {
             activity.openDownloads = false
         }
     }
+    LaunchedEffect(context) {
+        withContext(Dispatchers.IO) {
+            val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+            val cache = context.cacheDir
+            cache.listFiles()?.filter { it.isFile && it.name.startsWith("lfs-view") && it.lastModified() < cutoff }
+                ?.forEach { it.delete() }
+            File(cache, "preview").listFiles()?.filter { it.lastModified() < cutoff }?.forEach { entry ->
+                if (entry.isDirectory && runCatching { java.util.UUID.fromString(entry.name) }.isSuccess) {
+                    entry.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+                    entry.delete()
+                }
+            }
+        }
+    }
     val picker = androidx.lifecycle.viewmodel.compose.viewModel<DownloadPicker>()
     val prefs = remember(context) { context.getSharedPreferences("download-location", Context.MODE_PRIVATE) }
     var defaultTree by remember { mutableStateOf(prefs.getString("tree", null)?.toUri()) }
@@ -186,7 +201,7 @@ fun LanFileClientScreen() {
             context.contentResolver.takePersistableUriPermission(
                 uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION,
             )
-            prefs.edit().putString("tree", uri.toString()).apply()
+            prefs.edit { putString("tree", uri.toString()) }
             defaultTree = uri
         }.onFailure { viewModel.reportError("无法保留目录授权，请重新选择下载目录") }
     }
@@ -482,7 +497,7 @@ fun LanFileClientScreen() {
                             Row {
                                 TextButton(onClick = { chooseFolder.launch(defaultTree) }) { Text("选择目录") }
                                 if (defaultTree != null) TextButton(onClick = {
-                                    prefs.edit().remove("tree").apply()
+                                    prefs.edit { remove("tree") }
                                     defaultTree = null
                                 }) { Text("恢复默认") }
                             }
@@ -594,12 +609,12 @@ fun LanFileClientScreen() {
                 }
             }
         }
-        ViewerMark(state.viewerLabel)
+        ViewerMark(state.viewerLabel, Modifier.fillMaxSize())
     }
 }
 
 @Composable
-private fun ViewerMark(viewer: String) {
+private fun ViewerMark(viewer: String, modifier: Modifier) {
     if (viewer.isBlank()) return
     var clock by remember { mutableStateOf("") }
     LaunchedEffect(viewer) {
@@ -608,7 +623,7 @@ private fun ViewerMark(viewer: String) {
             kotlinx.coroutines.delay(10000)
         }
     }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+    Box(modifier, contentAlignment = Alignment.Center) {
         Text(viewer + " · " + clock, color = Color.White, maxLines = 2,
             modifier = Modifier.background(Color.Black.copy(alpha = .45f)).padding(4.dp))
     }
@@ -1685,16 +1700,18 @@ private fun PreviewDialog(
                         )
                     }
                     PreviewKind.Office -> {
-                        Text(
-                            "Office 文件使用系统应用打开本地副本。",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+                        if (preview.fileName.substringAfterLast('.').lowercase() in
+                            listOf("docx", "xlsx", "pptx", "odt", "ods", "odp")) {
+                            DocumentPreview(preview)
+                        } else {
+                            Text("此格式需要本机办公应用。")
+                        }
                         Text(
                             formatBytes(preview.size),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Button(enabled = allowDownload, onClick = onOpenSystem) {
+                        Button(enabled = allowDownload && viewer.isBlank() && preview.size <= 32L * 1024 * 1024, onClick = onOpenSystem) {
                             Text("系统预览")
                         }
                     }
@@ -1707,7 +1724,7 @@ private fun PreviewDialog(
                 }
             }
         }
-            ViewerMark(viewer)
+            ViewerMark(viewer, Modifier.matchParentSize())
         }
     }
 }
@@ -1727,7 +1744,8 @@ private fun StreamPlayer(
     val context = LocalContext.current
     var attempt by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
     val bookmark = remember(preview) { PlaybackBookmark() }
-    val result = remember(preview, attempt) { runCatching { createStreamPlayer(context, preview) } }
+    var software by remember(preview) { mutableStateOf(false) }
+    val result = remember(preview, attempt, software) { runCatching { createStreamPlayer(context, preview, software) } }
     val player = result.getOrNull()
     var failure by remember(result, attempt) { mutableStateOf(result.exceptionOrNull()?.let { playbackMessage(it) }) }
     var waiting by remember(player) { mutableStateOf(true) }
@@ -1774,6 +1792,10 @@ private fun StreamPlayer(
         }
     }
     Column(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = software, onCheckedChange = { software = it })
+            Text("优先本机软解", style = MaterialTheme.typography.labelSmall)
+        }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
         val message = failure
         if (message != null) {
@@ -1961,7 +1983,10 @@ private fun savePreviewTempFile(
     bytes: ByteArray,
 ): DownloadedFile {
     val directory = File(context.cacheDir, "preview").apply { mkdirs() }
-    val target = File(directory, fileName.toSafeFileName())
+    val isolated = File(directory, java.util.UUID.randomUUID().toString())
+    check(isolated.mkdir())
+    val target = File(isolated, fileName.toSafeFileName())
+    require(target.canonicalFile.parentFile == isolated.canonicalFile)
     target.writeBytes(bytes)
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
     return DownloadedFile(

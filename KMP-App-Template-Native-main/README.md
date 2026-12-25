@@ -7,7 +7,11 @@ It is currently a read-only preview build, with separate build and device-signin
 
 ## 3.0 原文件访问
 
-预览直接读取经过授权的原文件。服务端不再转换图片、转码或生成 HLS。本机无法解码时，仅有下载权限才能另存。Android 用本机图片解码器与 PDF 渲染器，iOS 通过 Quick Look 查看受支持的原文件。
+预览直接读取经过授权的原文件。服务端不再转换图片、转码或生成 HLS。本机无法解码时，仅有下载权限才能另存。Android 用本机图片解码器与 PDF 渲染器，iOS 使用 PDFKit、系统图片解码和 Quick Look。移动端均不修改原件。
+
+- Android：DOCX、XLSX、PPTX、ODT、ODS、ODP 可提取有限正文（最多 8 MiB XML、100 个工作表或幻灯片、12 万字符）。不重算公式、不运行宏，不保证原始排版；旧 DOC/XLS/PPT 和复杂版式需兼容办公应用。系统预览属于导出副本，要求下载权限并遵守审批，屏幕受保护时不外发。音视频可切换优先本机软件解码，是否可用取决于本机编解码器。
+- iOS：AVPlayer 负责解码；Quick Look 视系统支持范围预览办公文件。禁止下载、要求审批或屏幕保护时，不向 Quick Look 交付办公文件。检测到录屏或进入后台会遮挡受保护页面，但无法保证拦截系统截图。
+- 受限角色只列目录；下载需管理员在本机批准。等待最多 5 分钟，批准只适用于指定设备和当前文件版本。严格限制场景不要启用原件预览或另行签发临时链接。
 
 在下载位置中选择系统授权目录或恢复默认。Android 默认 Downloads/LanFileServer；iOS 默认「文件 → 我的 iPhone → LanFileServer → LanFileServer」。选择目录不移动旧文件。目录被移除、授权失效时请重新选择。
 
@@ -92,7 +96,7 @@ Android 1.6.0 配合服务端 2.0.0-preview.8：队列中的编号就是电脑�
 - Download files to an easy-to-find default location.
 - Save or export single and selected files to a user-chosen location on Android and iOS.
 - Batch select, batch download, and batch save files.
-- Preview authenticated PDF and Office files through Android system viewers or iOS Quick Look.
+- Render PDFs locally and apply device policy before handing files to other viewers.
 - Light, dark, and system theme modes.
 
 ## Build

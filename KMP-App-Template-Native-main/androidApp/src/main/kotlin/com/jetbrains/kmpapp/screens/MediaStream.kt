@@ -6,6 +6,8 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.DefaultExtractorsFactory
 import com.jetbrains.kmpapp.data.PreviewContent
@@ -17,7 +19,7 @@ import javax.net.ssl.SSLException
 
 /** 仅按文件流读取，清单中的外部地址不能继承配对凭据。监听器必须在 prepare 前注册。 */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal fun createStreamPlayer(context: Context, preview: PreviewContent): ExoPlayer {
+internal fun createStreamPlayer(context: Context, preview: PreviewContent, preferSoftware: Boolean = false): ExoPlayer {
     val url = preview.streamUrl.toHttpUrl()
     require(url.isHttps && preview.bearerToken.isNotBlank())
     val origin = url.newBuilder().encodedPath("/").query(null).build().toString()
@@ -28,7 +30,14 @@ internal fun createStreamPlayer(context: Context, preview: PreviewContent): ExoP
     // ADTS 裸 AAC 没有 MP4 的时间索引，允许按平均码率近似定位。
     val extractors = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
     val media = ProgressiveMediaSource.Factory(source, extractors).createMediaSource(MediaItem.fromUri(preview.streamUrl))
-    return ExoPlayer.Builder(context).build().apply { setMediaSource(media) }
+    val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+    if (preferSoftware) {
+        renderers.setMediaCodecSelector { mime, secure, tunneling ->
+            MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling).sortedByDescending { it.softwareOnly }
+        }
+    }
+    return ExoPlayer.Builder(context, renderers).build().apply { setMediaSource(media) }
 }
 
 internal fun playbackMessage(error: Throwable): String {

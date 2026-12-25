@@ -27,7 +27,16 @@ interface Reply {
   status: string;
 }
 
+export interface FileRights {
+  preview: boolean;
+  download: boolean;
+  requireApproval: boolean;
+  protectScreen: boolean;
+  watermark: string;
+}
+
 export interface FileItem {
+  rights?: FileRights;
   name: string;
   path: string;
   rootId: string;
@@ -119,7 +128,7 @@ function failHttp(status: number, paired: boolean): void {
 
 /** 不携带配对凭据跳转到另一个地址；大文件由系统直接写入沙箱。 */
 async function request(base: string, pin: string, path: string, token: string = '',
-  body: string = '', destination: string = ''): Promise<string> {
+  body: string = '', destination: string = '', approval: string = ''): Promise<string> {
   let rejected = false;
   const security: rcp.SecurityConfiguration = { remoteValidation: 'system' };
   if (pin) {
@@ -140,6 +149,9 @@ async function request(base: string, pin: string, path: string, token: string = 
     if (token) {
       headers.authorization = 'Bearer ' + token;
     }
+    if (approval) {
+      headers['x-lfs-approval'] = approval;
+    }
     if (body) {
       headers['content-type'] = 'application/json';
     }
@@ -148,6 +160,18 @@ async function request(base: string, pin: string, path: string, token: string = 
       req.destination = { kind: 'file', file: destination, keepLocal: false };
     }
     const res = await session.fetch(req);
+    if (path.startsWith('/api/download-requests?')) {
+      if (res.statusCode === 204 && approval) {
+        return 'approved';
+      }
+      const id = res.headers['x-lfs-approval'] ?? res.headers['X-LFS-Approval'];
+      if (res.statusCode === 202 && typeof id === 'string' && id.length > 0) {
+        return id;
+      }
+      if (res.statusCode !== 401) {
+        throw new ClientError('未获批准或文件已更改，请刷新');
+      }
+    }
     if (res.statusCode !== 200) {
       failHttp(res.statusCode, token.length > 0);
     }
@@ -211,7 +235,22 @@ async function withFile<T>(context: common.UIAbilityContext, server: Server, ite
   endpoint: string, consume: (path: string) => Promise<T>): Promise<T> {
   const path = context.cacheDir + '/lanfile-' + util.generateRandomUUID();
   try {
-    await request(server.base, server.pin, endpoint + '?' + locationQuery(item), server.token, '', path);
+    let approval = '';
+    if (endpoint === '/api/download' && item.rights?.requireApproval) {
+      for (let i = 0; i <= 150; ++i) {
+        const reply = await request(server.base, server.pin, '/api/download-requests?' + locationQuery(item),
+          server.token, '{}', '', approval);
+        if (reply === 'approved') {
+          break;
+        }
+        if (i === 150) {
+          throw new ClientError('审批等待超时');
+        }
+        approval = reply;
+        await new Promise<void>((resolve) => setTimeout(resolve, 2000));
+      }
+    }
+    await request(server.base, server.pin, endpoint + '?' + locationQuery(item), server.token, '', path, approval);
     if ((await fs.stat(path)).size !== item.size) {
       throw new ClientError('文件大小发生变化，请刷新后重新下载');
     }

@@ -2,6 +2,7 @@ import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { common } from '@kit.AbilityKit';
 import { Server, restoreServer, rememberServer, forgetServer } from '../data/Store';
 import { image } from '@kit.ImageKit';
+import { window } from '@kit.ArkUI';
 import { Ticket, FileItem, ClientError, scanTicket, submit, poll, listFiles, previewText, previewImage, saveFile } from '../data/Client';
 
 interface Folder {
@@ -184,6 +185,16 @@ struct Index {
     if (page > result.totalPages) {
       result = await listFiles(server, dir, result.totalPages, SORT_KEYS[sort], desc);
     }
+    const protect = result.items.some((entry: FileItem) => entry.rights?.protectScreen === true);
+    if (protect) {
+      try {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const mainWindow = await window.getLastWindow(context);
+        await mainWindow.setWindowPrivacyMode(true);
+      } catch {
+        throw new ClientError('当前窗口不支持隐私保护，不能展示受限内容');
+      }
+    }
     this.entries = result.items;
     this.sort = sort;
     this.desc = desc;
@@ -220,6 +231,10 @@ struct Index {
       return;
     }
     this.current = item;
+    if (item.rights?.preview === false) {
+      this.text = '管理员未授权预览';
+      return;
+    }
     if (this.server && /\.(png|jpe?g|webp|gif|bmp)$/i.test(item.name)) {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       this.picture = await previewImage(context, this.server, item);
@@ -237,6 +252,12 @@ struct Index {
   private async download(item: FileItem): Promise<void> {
     if (this.server) {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (item.rights?.download === false) {
+        throw new ClientError('没有下载权限');
+      }
+      if (item.rights?.requireApproval) {
+        this.notice = '正在等待管理员批准';
+      }
       this.notice = await saveFile(context, this.server, item) ? '已保存到所选位置' : '已取消保存';
     }
   }
@@ -361,10 +382,14 @@ struct Index {
       Image(this.picture).width('100%').layoutWeight(1).objectFit(ImageFit.Contain)
     } else {
       Scroll() {
-        Text(this.text || item.path).width('100%').fontSize(15).copyOption(CopyOptions.LocalDevice)
+        Text(this.text || item.path).width('100%').fontSize(15).copyOption(item.rights?.protectScreen ? CopyOptions.None : CopyOptions.LocalDevice)
       }.align(Alignment.TopStart).layoutWeight(1).margin({ top: 18, bottom: 16 })
     }
-    Button('另存为').width('100%').backgroundColor('#087565').enabled(!this.busy)
+    if (item.rights?.protectScreen) {
+      Text((item.rights?.watermark ?? '') + ' · ' + new Date().toLocaleString()).fontSize(12)
+    }
+    Button(item.rights?.requireApproval ? '申请下载' : '另存为').width('100%').backgroundColor('#087565')
+      .enabled(!this.busy && item.rights?.download !== false)
       .onClick(() => this.run(() => this.download(item)))
   }
 

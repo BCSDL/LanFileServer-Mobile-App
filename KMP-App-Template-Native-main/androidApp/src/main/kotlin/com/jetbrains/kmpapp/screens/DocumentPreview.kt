@@ -3,9 +3,12 @@ package com.jetbrains.kmpapp.screens
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import androidx.core.graphics.createBitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
@@ -67,7 +70,7 @@ private fun renderPage(file: File, index: Int, pdf: Boolean): Pair<Bitmap, Int> 
         PdfRenderer(descriptor).use { renderer ->
             renderer.openPage(index).use { page ->
                 val scale = 2048f / maxOf(page.width, page.height)
-                val output = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1),
+                val output = createBitmap((page.width * scale).toInt().coerceAtLeast(1),
                     (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 output.eraseColor(Color.WHITE)
                 page.render(output, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -82,6 +85,7 @@ internal fun DocumentPreview(preview: PreviewContent) {
     val cache = LocalContext.current.cacheDir
     var index by remember(preview) { mutableIntStateOf(0) }
     var page by remember(preview) { mutableStateOf<Pair<Bitmap, Int>?>(null) }
+    var text by remember(preview) { mutableStateOf<String?>(null) }
     var error by remember(preview) { mutableStateOf<String?>(null) }
     LaunchedEffect(preview) {
         try {
@@ -89,6 +93,10 @@ internal fun DocumentPreview(preview: PreviewContent) {
                 val file = File.createTempFile("lfs-view", ".tmp", cache)
                 try {
                     fetchDocument(preview, file)
+                    if (preview.kind == PreviewKind.Office) {
+                        text = OfficeText.read(file, preview.fileName.substringAfterLast('.').lowercase())
+                        return@withContext
+                    }
                     snapshotFlow { index }.collect { current ->
                         page = renderPage(file, current, preview.kind == PreviewKind.Pdf)
                     }
@@ -99,12 +107,14 @@ internal fun DocumentPreview(preview: PreviewContent) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = e.message?.takeIf { e is IllegalStateException || e is IllegalArgumentException } ?: "此设备无法预览该文件"
+            error = if (e is java.io.IOException) "无法读取预览文件" else "此设备无法预览该文件"
         }
     }
     val current = page
     when {
         error != null -> Text(error.orEmpty())
+        text != null -> Text(text.orEmpty(), Modifier.fillMaxWidth().heightIn(max = 280.dp)
+            .verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall)
         current == null -> CircularProgressIndicator()
         else -> {
             var scale by remember(current) { mutableFloatStateOf(1f) }

@@ -5,6 +5,7 @@ import UIKit
 import AVFoundation
 import AVKit
 import QuickLook
+import PDFKit
 import UniformTypeIdentifiers
 import KMPObservableViewModelSwiftUI
 import Shared
@@ -220,7 +221,10 @@ struct ListView: View {
                 )
             ) {
                 if let preview = viewModel.state.preview {
-                    PreviewSheet(preview: preview, onClose: viewModel.closePreview)
+                    let rights = state.files.first(where: { $0.rootId == preview.rootId && $0.path == preview.path })?.rights
+                    PreviewSheet(preview: preview,
+                                 allowExternal: rights?.download == true && rights?.requireApproval == false && !state.protectedView,
+                                 onClose: viewModel.closePreview)
                         .modifier(ScreenProtection(enabled: state.protectedView, viewer: state.viewerLabel))
                         .preferredColorScheme(state.themeMode.colorScheme)
                 }
@@ -1119,6 +1123,7 @@ private struct PreviewFrame<Content: View>: View {
 
 private struct PreviewSheet: View {
     let preview: PreviewContent
+    let allowExternal: Bool
     let onClose: () -> Void
 
     var body: some View {
@@ -1138,12 +1143,15 @@ private struct PreviewSheet: View {
                         .id(preview.streamUrl)
                 } else if preview.kind.name == "Pdf" || preview.kind.name == "Office" ||
                             (preview.kind.name == "Image" && !preview.streamUrl.isEmpty) {
-                    AuthenticatedDocumentPreview(preview: preview)
+                    if preview.kind.name == "Office" && !allowExternal {
+                        Text("当前授权不允许将办公文件交给系统预览，请联系管理员。")
+                    } else {
+                        AuthenticatedDocumentPreview(preview: preview)
+                    }
                 } else {
                     ScrollView {
                         Text(preview.text)
                             .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                     }
@@ -1151,6 +1159,20 @@ private struct PreviewSheet: View {
             }
         }
     }
+}
+
+private struct ReadOnlyPDF: UIViewRepresentable {
+    let url: URL
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.document = PDFDocument(url: url)
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        return view
+    }
+
+    func updateUIView(_ view: PDFView, context: Context) {}
 }
 
 private struct AuthenticatedDocumentPreview: View {
@@ -1162,7 +1184,17 @@ private struct AuthenticatedDocumentPreview: View {
     var body: some View {
         Group {
             if let localURL {
-                QuickLookPreview(url: localURL)
+                if preview.kind.name == "Pdf" {
+                    ReadOnlyPDF(url: localURL)
+                } else if preview.kind.name == "Image", let image = UIImage(contentsOfFile: localURL.path) {
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(uiImage: image).resizable().scaledToFit()
+                    }
+                } else if preview.kind.name == "Office" {
+                    QuickLookPreview(url: localURL)
+                } else {
+                    Text("此设备无法解码该图片")
+                }
             } else if let errorMessage {
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
@@ -1203,7 +1235,16 @@ private struct AuthenticatedDocumentPreview: View {
                 )
                 try Task.checkCancellation()
                 try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: downloaded.path)
-                guard QLPreviewController.canPreview(downloaded as NSURL) else {
+                let size = try downloaded.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                guard size.map({ Int64($0) }) == preview.size else {
+                    throw mobileError("文件已更改，请刷新目录")
+                }
+                if preview.kind.name == "Pdf" {
+                    guard let pdf = PDFDocument(url: downloaded), !pdf.isLocked, pdf.pageCount > 0 else {
+                        throw mobileError("PDF 已加密或无法读取")
+                    }
+                }
+                if preview.kind.name == "Office" && !QLPreviewController.canPreview(downloaded as NSURL) {
                     throw mobileError("此设备不支持该格式")
                 }
                 temporaryDirectory = directory
