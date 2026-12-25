@@ -12,7 +12,6 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.media3.player)
     implementation(libs.media3.okhttp)
-    implementation(libs.media3.hls)
     implementation(libs.media3.ui)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.camera.camera2)
@@ -47,8 +46,8 @@ android {
         applicationId = "com.jetbrains.kmpapp"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 15
-        versionName = "3.0.0-p0"
+        versionCode = 16
+        versionName = "3.0.0-p1"
         if (providers.gradleProperty("isolatedQueueCheck").orNull == "true") {
             testInstrumentationRunner = "com.jetbrains.kmpapp.downloads.QueueCheckRunner"
         }

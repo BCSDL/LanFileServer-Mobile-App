@@ -5,13 +5,11 @@ Kotlin Multiplatform native client for [LanFileServer](https://github.com/BCSDL/
 The [HarmonyOS ARM64 client](harmonyApp/README.md) uses ArkUI and a native Kotlin protocol library.
 It is currently a read-only preview build, with separate build and device-signing steps.
 
-## 音轨和字幕（Android / iOS 2.2.0）
+## 3.0 原文件访问
 
-使用服务端 2.1.0 并启用兼容播放。在“自动”或“兼容”下打开视频，有多条音轨或可用字幕时会出现对应菜单。切换时播放器会重新缓冲并尝试回到原来的时间点。“原片”不应用服务端选轨。字幕只烧进本次播放画面，下载的仍是原文件。
+预览直接读取经过授权的原文件。服务端不再转换图片、转码或生成 HLS。本机无法解码时，仅有下载权限才能另存。Android 用本机图片解码器与 PDF 渲染器，iOS 通过 Quick Look 查看受支持的原文件。
 
-例如把 UTF-8 的「旅行.zh.srt」和「旅行.mkv」放在同一个共享目录，重新打开视频即可选「外挂 · zh.srt」。服务端 2.2 还支持内嵌 PGS、DVD 和 DVB 图形字幕。暂不支持外挂 SUP 或 IDX/SUB。
-
-选好字幕后点「同步」，拖动或按 0.1 秒步进微调，再点「应用」。字幕比说话早就选延后，比说话晚就选提前，最多 30 秒。归零后点应用即可恢复，切换字幕轨也会清除偏移。2.1 服务端只显示原有选轨菜单。
+在下载位置中选择系统授权目录或恢复默认。Android 默认 Downloads/LanFileServer；iOS 默认「文件 → 我的 iPhone → LanFileServer → LanFileServer」。选择目录不移动旧文件。目录被移除、授权失效时请重新选择。
 
 ## 音视频预览（1.8.0）
 
@@ -87,7 +85,7 @@ Android 1.6.0 配合服务端 2.0.0-preview.8：队列中的编号就是电脑�
 - Auto-refresh the current file list so server-side folder and file changes appear in the app.
 - Browse shared roots and folders.
 - Sort directory entries by name, modified time, size, or type in ascending or descending order.
-- Use `/api/preview/text` for text and `/api/thumbnail` for images. When thumbnails are unavailable, request the original only for explicit system preview.
+- Text previews use /api/preview/text; other full previews use the authenticated original stream.
 - Show lightweight thumbnails or text snippets for previewable files.
 - Stream uploads from the Android or iOS system file picker without loading the whole file into memory.
 - Rename files and folders, or delete one/many selected entries with confirmation.

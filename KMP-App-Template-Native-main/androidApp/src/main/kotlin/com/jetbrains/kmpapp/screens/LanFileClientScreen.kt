@@ -172,6 +172,17 @@ fun LanFileClientScreen() {
         }
     }
     val picker = androidx.lifecycle.viewmodel.compose.viewModel<DownloadPicker>()
+    val prefs = remember(context) { context.getSharedPreferences("download-location", Context.MODE_PRIVATE) }
+    var defaultTree by remember { mutableStateOf(prefs.getString("tree", null)?.toUri()) }
+    val chooseFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+            prefs.edit().putString("tree", uri.toString()).apply()
+            defaultTree = uri
+        }.onFailure { viewModel.reportError("无法保留目录授权，请重新选择下载目录") }
+    }
     var pendingDeleteItems by remember { mutableStateOf<List<FileItem>>(emptyList()) }
     var pendingRenameItem by remember { mutableStateOf<FileItem?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -234,6 +245,11 @@ fun LanFileClientScreen() {
                 zip -> saveZip.launch(task.name)
                 else -> saveFile.launch(task.name)
             }
+        } else if (defaultTree != null) {
+            val uri = defaultTree ?: return
+            if (context.contentResolver.persistedUriPermissions.none { it.uri == uri && it.isWritePermission }) {
+                viewModel.reportError("下载目录授权已失效，请重新选择")
+            } else submit(task.copy(tree = true), uri)
         } else if (Build.VERSION.SDK_INT < 29 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -446,6 +462,20 @@ fun LanFileClientScreen() {
                                 .fillMaxWidth()
                                 .widthIn(max = contentMaxWidth),
                         )
+                    }
+
+                    item(key = "location") {
+                        Column(Modifier.fillMaxWidth().widthIn(max = contentMaxWidth)) {
+                            val name = defaultTree?.let { android.provider.DocumentsContract.getTreeDocumentId(it) }
+                            Text("下载位置：" + (name ?: "Downloads/LanFileServer"))
+                            Row {
+                                TextButton(onClick = { chooseFolder.launch(defaultTree) }) { Text("选择目录") }
+                                if (defaultTree != null) TextButton(onClick = {
+                                    prefs.edit().remove("tree").apply()
+                                    defaultTree = null
+                                }) { Text("恢复默认") }
+                            }
+                        }
                     }
 
                     item(key = "pairing") {
@@ -1130,10 +1160,10 @@ private fun BrowserPanel(
                         Text(
                             when {
                                 state.canMutateCurrentFolder ->
-                                    "默认下载保存到 Downloads/LanFileServer；删除文件夹会同时删除其中内容。"
+                                    "删除文件夹会同时删除其中内容。"
                                 state.currentRootId != null ->
                                     "当前客户端或共享目录为只读；上传、重命名和删除不可用。"
-                                else -> "进入共享目录后可上传文件；下载内容保存在 Downloads/LanFileServer。"
+                                else -> "进入共享目录后可上传文件。"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1603,27 +1633,7 @@ private fun PreviewDialog(
             ) {
                 Text(preview.fileName, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 when (preview.kind) {
-                    PreviewKind.Image -> {
-                        val imageBitmap = remember(preview.imageBase64) {
-                            if (preview.imageBase64.isBlank()) return@remember null
-                            val bytes = Base64.decode(preview.imageBase64, Base64.DEFAULT)
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                        }
-                        if (preview.imageBase64.isBlank() && preview.streamUrl.isNotBlank()) {
-                            Text(formatBytes(preview.size), style = MaterialTheme.typography.bodySmall)
-                            Button(enabled = allowDownload, onClick = onOpenSystem) { Text("系统预览原图") }
-                        } else if (imageBitmap == null) {
-                            Text("图片预览失败")
-                        } else {
-                            Image(
-                                bitmap = imageBitmap,
-                                contentDescription = preview.fileName,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .size(width = 320.dp, height = 420.dp),
-                            )
-                        }
-                    }
+                    PreviewKind.Image, PreviewKind.Pdf -> DocumentPreview(preview)
                     PreviewKind.Text -> {
                         Text(
                             preview.text,
@@ -1644,14 +1654,9 @@ private fun PreviewDialog(
                                 .size(width = 320.dp, height = if (preview.kind == PreviewKind.Audio) 224.dp else 320.dp),
                         )
                     }
-                    PreviewKind.Pdf,
                     PreviewKind.Office -> {
                         Text(
-                            if (preview.kind == PreviewKind.Pdf) {
-                                "PDF 可使用系统预览打开。"
-                            } else {
-                                "Office 文件使用系统应用打开本地副本。"
-                            },
+                            "Office 文件使用系统应用打开本地副本。",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Text(
@@ -1665,47 +1670,13 @@ private fun PreviewDialog(
                     }
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    if (preview.kind == PreviewKind.Video || preview.kind == PreviewKind.Audio) {
+                    if (allowDownload) {
                         TextButton(enabled = allowDownload, onClick = onDownload) { Text("加入下载队列") }
                     }
                     OutlinedButton(onClick = onDismiss) { Text("关闭") }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun CaptionTiming(offset: Int, limit: Int, onApply: (Int) -> Unit) {
-    fun label(ms: Int): String = when {
-        ms == 0 -> "同步"
-        ms < 0 -> "提前 ${-ms / 1000.0} 秒"
-        else -> "延后 ${ms / 1000.0} 秒"
-    }
-    var editing by remember { mutableStateOf(false) }
-    var draft by remember(offset) { androidx.compose.runtime.mutableIntStateOf(offset) }
-    TextButton(onClick = { draft = offset; editing = true }) {
-        Text(label(offset), maxLines = 1)
-    }
-    if (editing) {
-        AlertDialog(
-            onDismissRequest = { editing = false },
-            title = { Text("字幕时间") },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(label(draft), style = MaterialTheme.typography.titleLarge)
-                    Slider(value = draft.toFloat(), valueRange = -limit.toFloat()..limit.toFloat(),
-                        onValueChange = { draft = Math.round(it / 100f) * 100 })
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        TextButton(enabled = draft > -limit, onClick = { draft -= 100 }) { Text("提前 0.1 秒") }
-                        TextButton(onClick = { draft = 0 }) { Text("归零") }
-                        TextButton(enabled = draft < limit, onClick = { draft += 100 }) { Text("延后 0.1 秒") }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { editing = false; onApply(draft) }) { Text("应用") } },
-            dismissButton = { TextButton(onClick = { editing = false }) { Text("取消") } },
-        )
     }
 }
 
@@ -1716,27 +1687,6 @@ private class PlaybackBookmark {
 }
 
 @Composable
-private fun TrackMenu(
-    modifier: Modifier, default: String, choices: List<MediaTrack>, selected: String, onSelect: (String) -> Unit,
-) {
-    var open by remember { mutableStateOf(false) }
-    Box(modifier) {
-        TextButton(onClick = { open = true }) {
-            Text(choices.firstOrNull { it.id == selected }?.label ?: default,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            (listOf(MediaTrack("", default)) + choices).forEach { track ->
-                DropdownMenuItem(text = {
-                    Text(track.label, color = if (selected == track.id) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }, onClick = { open = false; onSelect(track.id) })
-            }
-        }
-    }
-}
-
-@Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private fun StreamPlayer(
     preview: PreviewContent,
@@ -1744,63 +1694,15 @@ private fun StreamPlayer(
 ) {
     val context = LocalContext.current
     var attempt by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var choice by remember(preview) { mutableStateOf("自动") }
-    var height by remember(preview) { androidx.compose.runtime.mutableIntStateOf(0) }
     val bookmark = remember(preview) { PlaybackBookmark() }
-    var tracks by remember(preview) { mutableStateOf<MediaTracks?>(null) }
-    var audio by remember(preview) { mutableStateOf("") }
-    var subtitle by remember(preview) { mutableStateOf("") }
-    var offset by remember(preview, subtitle) { androidx.compose.runtime.mutableIntStateOf(0) }
-    DisposableEffect(preview) {
-        val probe = CompatibleSession(preview, 0, false)
-        val scope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate)
-        val job = scope.launch {
-            try {
-                tracks = withContext(Dispatchers.IO) { probe.tracks() }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // 旧版服务没有轨道接口，仍可直放和自动回退。
-            }
-        }
-        onDispose { job.cancel(); probe.close() }
-    }
-    var fallback by remember(preview, choice, height, attempt, audio, subtitle) { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
-    val compatibility = fallback || choice == "兼容" || height > 0 ||
-        (choice != "原片" && (audio.isNotEmpty() || subtitle.isNotEmpty()))
-    val session = remember(preview, choice, height, fallback, attempt, audio, subtitle, offset) {
-        if (compatibility) CompatibleSession(preview, height, choice == "兼容" || height > 0,
-            audio.toIntOrNull(), subtitle, tracks?.revision.orEmpty(), offset) else null
-    }
-    var playlist by remember(session) { mutableStateOf<String?>(null) }
-    var openingError by remember(session) { mutableStateOf<String?>(null) }
-    DisposableEffect(session) { onDispose { session?.close() } }
-    LaunchedEffect(session) {
-        if (session != null) {
-            try {
-                playlist = withContext(Dispatchers.IO) { session.open() }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                openingError = if (e is MediaStartException) {
-                    e.message
-                } else "无法建立兼容播放会话"
-            }
-        }
-    }
-    val result = remember(preview, session, playlist, attempt) {
-        runCatching { if (compatibility && playlist == null) null else createStreamPlayer(context, preview, playlist) }
-    }
+    val result = remember(preview, attempt) { runCatching { createStreamPlayer(context, preview) } }
     val player = result.getOrNull()
     var failure by remember(result, attempt) { mutableStateOf(result.exceptionOrNull()?.let { playbackMessage(it) }) }
     var waiting by remember(player) { mutableStateOf(true) }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                if (choice == "自动" && !compatibility && error.errorCode in 3000..4999) {
-                    fallback = true
-                } else failure = playbackMessage(error)
+                failure = playbackMessage(error)
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 waiting = playbackState == Player.STATE_BUFFERING
@@ -1808,8 +1710,7 @@ private fun StreamPlayer(
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
                 if (listOf(androidx.media3.common.C.TRACK_TYPE_VIDEO, androidx.media3.common.C.TRACK_TYPE_AUDIO)
                         .any { tracks.containsType(it) && !tracks.isTypeSelected(it) }) {
-                    if (choice == "自动" && !compatibility) fallback = true
-                    else failure = "设备不支持此编码，请切换兼容播放或下载原文件"
+                    failure = "此设备无法解码原件"
                     player?.stop()
                 }
             }
@@ -1833,7 +1734,7 @@ private fun StreamPlayer(
     }
     LaunchedEffect(player, waiting, failure) {
         if (player != null && waiting && failure == null) {
-            kotlinx.coroutines.delay(if (compatibility) 60000L else 20000L)
+            kotlinx.coroutines.delay(20000L)
             if (player.playbackState == Player.STATE_BUFFERING) {
                 failure = "缓冲超时，请检查局域网连接"
                 player.stop()
@@ -1841,50 +1742,8 @@ private fun StreamPlayer(
         }
     }
     Column(modifier) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            listOf("自动", "原片", "兼容").forEach { option ->
-                FilterChip(selected = choice == option, onClick = {
-                    choice = option
-                    height = 0
-                    attempt++
-                }, label = { Text(option) })
-            }
-            if (preview.kind == PreviewKind.Video && choice != "原片") {
-                Box {
-                    TextButton(onClick = { menu = true }) { Text(if (height == 0) "画质" else "${height}p") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        listOf(0, 1080, 720, 480).forEach { h ->
-                            DropdownMenuItem(text = { Text(if (h == 0) "自动画质" else "${h}p") }, onClick = {
-                                menu = false
-                                height = h
-                            })
-                        }
-                    }
-                }
-            }
-        }
-        tracks?.takeIf { choice != "原片" && (it.audio.size > 1 || it.subtitles.isNotEmpty()) }?.let { list ->
-            Row(Modifier.fillMaxWidth()) {
-                if (list.audio.size > 1) {
-                    TrackMenu(Modifier.weight(1f), "默认音轨", list.audio, audio) { audio = it }
-                }
-                if (list.subtitles.isNotEmpty()) {
-                    TrackMenu(Modifier.weight(1f), "关闭字幕", list.subtitles, subtitle) { subtitle = it }
-                    if (subtitle.isNotEmpty() && list.subtitleOffsetLimitMs >= 100) {
-                        CaptionTiming(offset, list.subtitleOffsetLimitMs) { offset = it }
-                    }
-                }
-            }
-        }
-        if (playlist != null) {
-            Text(when (session?.mode) {
-                "audio" -> "音轨转换"
-                "remux" -> "无损转封装"
-                else -> "视频转码"
-            }, style = MaterialTheme.typography.labelSmall)
-        }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-        val message = openingError ?: failure
+        val message = failure
         if (message != null) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text(message, style = MaterialTheme.typography.bodyMedium)
@@ -2052,11 +1911,15 @@ private fun openDownloadedFile(context: Context, path: String?, uriString: Strin
 }
 
 private fun openDownloadsFolder(context: Context) {
-    val intent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+    val tree = context.getSharedPreferences("download-location", Context.MODE_PRIVATE).getString("tree", null)?.toUri()
+    val intent = if (tree == null) Intent(DownloadManager.ACTION_VIEW_DOWNLOADS) else {
+        val folder = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, android.provider.DocumentsContract.getTreeDocumentId(tree))
+        Intent(Intent.ACTION_VIEW).setDataAndType(folder, "vnd.android.document/directory").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
     runCatching {
         context.startActivity(intent)
     }.onFailure {
-        Toast.makeText(context, "请在文件管理器中打开 Downloads/LanFileServer", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, "请在文件管理器中打开所选下载目录", Toast.LENGTH_LONG).show()
     }
 }
 

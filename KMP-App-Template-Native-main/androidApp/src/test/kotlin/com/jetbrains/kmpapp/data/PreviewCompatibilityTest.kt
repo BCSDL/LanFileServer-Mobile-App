@@ -123,7 +123,9 @@ class PreviewCompatibilityTest {
     @Test
     fun legacyServerUsesThumbnailEndpoint() =
         withServer("""{"deviceId":"demo"}""", HttpStatusCode.OK) { repo, calls ->
-            assertTrue(repo.preview(server, photo).imageBase64.isNotEmpty())
+            assertTrue(repo.preview(server, photo).streamUrl.contains("/api/stream?"))
+            assertTrue(calls.isEmpty())
+            assertTrue(repo.rowThumbnail(server, photo)?.imageBase64?.isNotEmpty() == true)
             assertEquals(listOf("/api/device", "/api/thumbnail"), calls)
         }
 
@@ -137,10 +139,23 @@ class PreviewCompatibilityTest {
         }
 
     @Test
+    fun originalOfficeImagesAndPdfUsePinnedStreamsWithoutPrefetch() =
+        withServer("{}", HttpStatusCode.OK) { repo, calls ->
+            for (ext in "doc docx xls xlsx ppt pptx pdf rtf odt ods odp jpg webp avif heic tiff".split(" ")) {
+                val file = photo.copy(name = "x.$ext", path = "/x.$ext")
+                val preview = repo.preview(server, file)
+                assertTrue(preview.streamUrl.endsWith("/api/stream?rootId=r&path=%2Fx.$ext"))
+                assertEquals(server.token, preview.bearerToken)
+            }
+            assertTrue(calls.isEmpty())
+        }
+
+    @Test
     fun forbiddenDoesNotFallBackToOriginalImage() =
         withServer("""{"deviceId":"demo"}""", HttpStatusCode.Forbidden) { repo, calls ->
-            val failure = runCatching { repo.preview(server, photo) }.exceptionOrNull()
-            assertTrue(failure is LanApiException && failure.isPermissionDenied)
+            assertNull(repo.rowThumbnail(server, photo))
+            val denied = photo.copy(rights = photo.rights.copy(preview = false))
+            assertTrue(runCatching { repo.preview(server, denied) }.exceptionOrNull() is IllegalArgumentException)
             assertEquals(listOf("/api/device", "/api/thumbnail"), calls)
         }
 }

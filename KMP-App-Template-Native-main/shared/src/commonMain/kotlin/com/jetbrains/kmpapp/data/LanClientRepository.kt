@@ -216,9 +216,9 @@ class LanClientRepository(
         return items.map { download(server, it) }
     }
 
-    suspend fun downloadZip(server: PairedServer, items: List<FileItem>): DownloadedFile {
+    suspend fun downloadZip(server: PairedServer, items: List<FileItem>, directory: String? = null): DownloadedFile {
         require(items.isNotEmpty()) { "请选择要打包下载的内容" }
-        return downloads.download(api, server, items, zipFileName(items), true, null)
+        return downloads.download(api, server, items, zipFileName(items), true, directory)
     }
 
     suspend fun downloadZipBytes(server: PairedServer, items: List<FileItem>): ByteArray {
@@ -280,18 +280,7 @@ class LanClientRepository(
             ?: throw IllegalStateException("该文件类型暂不支持在线预览，请下载后打开")
 
         return when (previewKind) {
-            PreviewKind.Image -> {
-                val thumbnail = imageThumbnail(server, item, 512)
-                    ?: return systemPreview(server, item, PreviewKind.Image)
-                PreviewContent(
-                    fileName = item.name,
-                    kind = PreviewKind.Image,
-                    rootId = item.rootId,
-                    path = item.path,
-                    size = item.size,
-                    imageBase64 = Base64.encode(thumbnail),
-                )
-            }
+            PreviewKind.Image -> systemPreview(server, item, PreviewKind.Image)
             PreviewKind.Text -> PreviewContent(
                 fileName = item.name,
                 kind = PreviewKind.Text,
@@ -371,13 +360,13 @@ class LanClientRepository(
     private fun previewKind(item: FileItem): PreviewKind? {
         val extension = item.name.substringAfterLast('.', "").lowercase()
         return when (extension) {
-            "jpg", "jpeg", "png", "gif", "bmp" -> PreviewKind.Image
+            "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "avif", "tif", "tiff" -> PreviewKind.Image
             "pdf" -> PreviewKind.Pdf
             "mp4", "m4v", "mov", "qt", "webm", "mkv", "avi", "3gp", "3gpp", "3g2",
             "mpg", "mpeg", "m2ts", "mts", "flv", "wmv", "ogv" -> PreviewKind.Video
             "mp3", "m4a", "m4b", "aac", "wav", "wave", "flac", "ogg", "oga", "opus",
             "aif", "aiff", "aifc", "caf", "amr", "ac3", "eac3", "mka", "weba", "wma", "ape" -> PreviewKind.Audio
-            "doc", "docx", "xls", "xlsx", "ppt", "pptx" -> PreviewKind.Office
+            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf" -> PreviewKind.Office
             "txt", "md", "json", "xml", "csv", "log", "kt", "kts", "java", "cs",
             "js", "ts", "html", "css", "py", "rs", "go", "yaml", "yml", "ini" -> PreviewKind.Text
             else -> null

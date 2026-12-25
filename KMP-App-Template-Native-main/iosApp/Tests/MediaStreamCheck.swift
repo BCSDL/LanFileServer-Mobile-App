@@ -20,53 +20,6 @@ struct MediaStreamCheck {
             try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
-        precondition(!CompatibleMedia.validManifest(Data("#EXTM3U\nhttps://invalid.example/item.ts".utf8)))
-        for ext in ["mkv", "aiff"] {
-            let relay = try CompatibleMedia(url: URL(string: url + ext)!, token: "sample-only", fingerprint: pin)
-            defer { relay.stop() }
-            let local: URL
-            if ext == "mkv" {
-                let tracks = try await relay.tracks()
-                precondition(tracks.audio.map(\.id) == ["0", "1"] && tracks.subtitles.first?.id == "s0")
-                precondition(tracks.subtitleOffsetLimitMs == 30000 && tracks.subtitles.last?.id == "s1")
-                local = try await relay.open(height: 0, force: false, audio: 1,
-                                             subtitle: "s1", revision: tracks.revision, subtitleOffsetMs: -1200)
-            } else {
-                local = try await relay.open(height: 0, force: false)
-            }
-            guard local.host == "127.0.0.1", !local.absoluteString.contains("sample-only") else {
-                throw MediaFailure("Unexpected relay URI")
-            }
-            let (manifest, _) = try await URLSession.shared.data(from: local)
-            guard CompatibleMedia.validManifest(manifest) else { throw MediaFailure("Local playlist failed") }
-            let (segment, _) = try await URLSession.shared.data(from: local.deletingLastPathComponent().appendingPathComponent("0.ts"))
-            guard segment.first == 0x47, segment.count.isMultiple(of: 188) else { throw MediaFailure("Invalid TS data") }
-            log("HLS playlist and TS OK \(ext)")
-            let asset = AVURLAsset(url: local)
-            let item = AVPlayerItem(asset: asset)
-            let player = AVPlayer(playerItem: item)
-            player.automaticallyWaitsToMinimizeStalling = false
-            player.isMuted = true
-            defer { player.pause() }
-            log("HLS player created \(ext)")
-            player.play()
-            for _ in 0..<140 {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                if item.status == .failed { throw item.error ?? MediaFailure("HLS failed") }
-                if item.status == .readyToPlay { break }
-            }
-            log("HLS player \(item.status.rawValue) ranges=\(item.loadedTimeRanges.count) duration=\(item.duration.seconds) \(ext)")
-            guard item.status == .readyToPlay else { throw MediaFailure("HLS startup timeout " + ext) }
-            player.pause()
-            player.seek(to: CMTime(seconds: 3, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
-            for _ in 0..<120 {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                if player.currentTime().seconds >= 2.9 && !item.loadedTimeRanges.isEmpty { break }
-            }
-            log("HLS seek time=\(player.currentTime().seconds) ranges=\(item.loadedTimeRanges.count)")
-            guard player.currentTime().seconds >= 2.9, !item.loadedTimeRanges.isEmpty else { throw MediaFailure("HLS seek failed") }
-            log("HLS PASS \(ext)")
-        }
         for ext in ["mp4", "mov", "cover", "mp3"] {
             let image = try await MediaStream.cover(
                 url: URL(string: url + ext)!, fileName: ext == "cover" ? "sample.mp3" : "sample." + ext,

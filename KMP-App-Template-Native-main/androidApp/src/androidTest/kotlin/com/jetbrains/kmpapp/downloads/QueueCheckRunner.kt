@@ -38,8 +38,8 @@ class QueueCheckRunner : Instrumentation() {
                 finish(Activity.RESULT_OK, report)
                 return
             }
-            if (media == "true" || media == "server") {
-                val summary = checkMedia(requireNotNull(expectedPin), media == "server")
+            if (media == "true") {
+                val summary = checkMedia(requireNotNull(expectedPin))
                 report.putString("stream", summary)
                 finish(Activity.RESULT_OK, report)
                 return

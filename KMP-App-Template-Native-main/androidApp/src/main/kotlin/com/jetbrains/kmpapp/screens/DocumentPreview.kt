@@ -1,0 +1,126 @@
+package com.jetbrains.kmpapp.screens
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.jetbrains.kmpapp.data.PreviewContent
+import com.jetbrains.kmpapp.data.PreviewKind
+import com.jetbrains.kmpapp.data.secureLanClient
+import kotlinx.coroutines.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
+import java.io.File
+
+private const val PREVIEW_LIMIT = 128L * 1024 * 1024
+
+private suspend fun fetchDocument(preview: PreviewContent, file: File) {
+    require(preview.size <= PREVIEW_LIMIT) { "文件过大，请使用下载功能" }
+    val url = preview.streamUrl.toHttpUrl()
+    val origin = url.newBuilder().encodedPath("/").query(null).build().toString()
+    val client = secureLanClient(origin, preview.certificateFingerprint)
+    val request = Request.Builder().url(url).header("Authorization", "Bearer " + preview.bearerToken).build()
+    client.newCall(request).execute().use { response ->
+        check(response.code == 200) { "读取失败 (HTTP " + response.code + ")" }
+        val stream = checkNotNull(response.body).byteStream()
+        val buffer = ByteArray(65536)
+        var total = 0L
+        file.outputStream().use { out ->
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val n = stream.read(buffer)
+                if (n < 0) break
+                total += n
+                check(total <= PREVIEW_LIMIT) { "超出本机预览大小上限" }
+                out.write(buffer, 0, n)
+            }
+        }
+        check(total == preview.size) { "文件已变化，请刷新" }
+    }
+}
+
+private fun renderPage(file: File, index: Int, pdf: Boolean): Pair<Bitmap, Int> {
+    if (!pdf) {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, options)
+        options.inJustDecodeBounds = false
+        while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 3072) {
+            options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
+        }
+        return checkNotNull(BitmapFactory.decodeFile(file.path, options)) { "设备无法解码此图片" } to 1
+    }
+    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+        PdfRenderer(descriptor).use { renderer ->
+            renderer.openPage(index).use { page ->
+                val scale = 2048f / maxOf(page.width, page.height)
+                val output = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1),
+                    (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                output.eraseColor(Color.WHITE)
+                page.render(output, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                return output to renderer.pageCount
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DocumentPreview(preview: PreviewContent) {
+    val cache = LocalContext.current.cacheDir
+    var index by remember(preview) { mutableIntStateOf(0) }
+    var page by remember(preview) { mutableStateOf<Pair<Bitmap, Int>?>(null) }
+    var error by remember(preview) { mutableStateOf<String?>(null) }
+    LaunchedEffect(preview) {
+        try {
+            withContext(Dispatchers.IO) {
+                val file = File.createTempFile("lfs-view", ".tmp", cache)
+                try {
+                    fetchDocument(preview, file)
+                    snapshotFlow { index }.collect { current ->
+                        page = renderPage(file, current, preview.kind == PreviewKind.Pdf)
+                    }
+                } finally {
+                    file.delete()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message?.takeIf { e is IllegalStateException || e is IllegalArgumentException } ?: "此设备无法预览该文件"
+        }
+    }
+    val current = page
+    when {
+        error != null -> Text(error.orEmpty())
+        current == null -> CircularProgressIndicator()
+        else -> {
+            var scale by remember(current) { mutableFloatStateOf(1f) }
+            var offset by remember(current) { mutableStateOf(Offset.Zero) }
+            val transform = rememberTransformableState { zoom, pan, _ ->
+                scale = (scale * zoom).coerceIn(1f, 5f)
+                offset = if (scale == 1f) Offset.Zero else offset + pan
+            }
+            Image(current.first.asImageBitmap(), preview.fileName,
+                Modifier.fillMaxWidth().fillMaxHeight(.5f).clipToBounds().transformable(transform)
+                    .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y))
+            if (current.second > 1) Row {
+                TextButton(enabled = index > 0, onClick = { index-- }) { Text("上一页") }
+                Text(" " + (index + 1) + " / " + current.second + " ")
+                TextButton(enabled = index + 1 < current.second, onClick = { index++ }) { Text("下一页") }
+            }
+        }
+    }
+}

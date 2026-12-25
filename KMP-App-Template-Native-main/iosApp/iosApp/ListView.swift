@@ -14,6 +14,66 @@ struct ListView: View {
     var viewModel = LanFileClientViewModel(
         repository: KoinDependencies().lanClientRepository
     )
+    @AppStorage("download.bookmark") private var bookmark = Data()
+    @AppStorage("download.location") private var folderName = ""
+    @State private var choosingDirectory = false
+    @State private var scopedDirectory: URL?
+
+    private func startDownload(_ action: () -> Void) {
+        do {
+            if scopedDirectory == nil && !bookmark.isEmpty {
+                var stale = false
+                let url = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI],
+                                  relativeTo: nil, bookmarkDataIsStale: &stale)
+                guard !stale, url.startAccessingSecurityScopedResource() else {
+                    throw mobileError("目录授权失效")
+                }
+                scopedDirectory = url
+            }
+            viewModel.setDestination(path: scopedDirectory?.path)
+            action()
+        } catch {
+            viewModel.reportError(message: "下载目录不可用，请重新选择")
+        }
+    }
+
+    private func releaseDirectory() {
+        scopedDirectory?.stopAccessingSecurityScopedResource()
+        scopedDirectory = nil
+    }
+
+    private var locationPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("下载位置").font(.headline)
+            Text(bookmark.isEmpty ? "文件 / 我的 iPhone / LanFileServer / LanFileServer" : folderName)
+                .font(.footnote).foregroundStyle(.secondary)
+            HStack {
+                Button("选择目录") { choosingDirectory = true }
+                if !bookmark.isEmpty {
+                    Button("恢复默认") {
+                        releaseDirectory()
+                        bookmark = Data()
+                        folderName = ""
+                    }
+                }
+            }.buttonStyle(.bordered)
+        }
+        .disabled(viewModel.state.activeDownloadCount > 0)
+        .fileImporter(isPresented: $choosingDirectory, allowedContentTypes: [.folder]) { result in
+            do {
+                let url = try result.get()
+                guard url.startAccessingSecurityScopedResource() else { throw mobileError("未获目录权限") }
+                defer { url.stopAccessingSecurityScopedResource() }
+                let data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+                releaseDirectory()
+                bookmark = data
+                folderName = url.lastPathComponent
+            } catch {
+                viewModel.reportError(message: "无法保留目录授权，请重新选择")
+            }
+        }
+    }
+
     @State private var showingScanner = false
     @State private var scannedCode: String?
     @State private var showingFileImporter = false
@@ -35,6 +95,7 @@ struct ListView: View {
                         state: state,
                         onThemeChange: { viewModel.updateThemeMode(mode: $0) }
                     )
+                    locationPanel
                     PairingPanel(
                         state: state,
                         onHostChange: { viewModel.updateManualHost(value: $0) },
@@ -61,12 +122,12 @@ struct ListView: View {
                         onBack: viewModel.goBack,
                         onOpenFolder: { viewModel.openFolder(item: $0) },
                         onPreview: { viewModel.previewFile(item: $0) },
-                        onDownload: { viewModel.downloadFile(item: $0) },
+                        onDownload: { item in startDownload { viewModel.downloadFile(item: item) } },
                         onToggleSelection: { viewModel.toggleFileSelection(item: $0) },
                         onSelectAll: viewModel.selectAllFiles,
                         onClearSelection: viewModel.clearSelection,
-                        onDownloadSelected: viewModel.downloadSelectedFiles,
-                        onDownloadZip: viewModel.downloadSelectedZip,
+                        onDownloadSelected: { startDownload { viewModel.downloadSelectedFiles() } },
+                        onDownloadZip: { startDownload { viewModel.downloadSelectedZip() } },
                         onSaveSelectedAs: {
                             guard let server = state.selectedServer else { return }
                             prepareBatchExport(files: state.selectedFiles, server: server)
@@ -90,7 +151,7 @@ struct ListView: View {
                     if !state.downloadQueue.isEmpty || !state.downloadHistory.isEmpty {
                         DownloadPanel(
                             state: state,
-                            onRetry: { viewModel.retryDownload(taskId: $0) },
+                            onRetry: { id in startDownload { viewModel.retryDownload(taskId: id) } },
                             onDismiss: { viewModel.dismissDownloadTask(taskId: $0) },
                             onClearHistory: viewModel.clearDownloadHistory
                         )
@@ -99,6 +160,9 @@ struct ListView: View {
                 .padding()
             }
             .navigationTitle("LanFileServer")
+            .onChange(of: state.activeDownloadCount) { count in
+                if count == 0 { releaseDirectory() }
+            }
             .sheet(isPresented: $showingScanner, onDismiss: {
                 guard let text = scannedCode else { return }
                 scannedCode = nil
@@ -1093,6 +1157,7 @@ private struct AuthenticatedDocumentPreview: View {
                     throw mobileError("预览地址无效")
                 }
                 let directory = try makeCleanTemporaryDirectory(name: "LanFileServerPreview-\(UUID().uuidString)")
+                defer { if localURL == nil { try? FileManager.default.removeItem(at: directory) } }
                 let downloader = PinnedDocumentDownloader(
                     bearerToken: preview.bearerToken,
                     certificateFingerprint: preview.certificateFingerprint
@@ -1102,6 +1167,10 @@ private struct AuthenticatedDocumentPreview: View {
                     fileName: preview.fileName,
                     destinationDirectory: directory
                 )
+                try Task.checkCancellation()
+                guard QLPreviewController.canPreview(downloaded as NSURL) else {
+                    throw mobileError("此设备不支持该格式")
+                }
                 temporaryDirectory = directory
                 localURL = downloaded
             } catch is CancellationError {
@@ -1364,66 +1433,12 @@ private func shortFingerprint(_ fingerprint: String) -> String {
     return "\(String(formatted.prefix(23)))...\(String(formatted.suffix(23)))"
 }
 
-private struct CaptionTiming: View {
-    @Binding var milliseconds: Int
-    @State private var editing = false
-    @State private var draft = 0
-    let limit: Int
-
-    private func label(_ value: Int) -> String {
-        if value == 0 { return "同步" }
-        return (value < 0 ? "提前 " : "延后 ") + String(format: "%.1f 秒", abs(Double(value)) / 1000)
-    }
-
-    var body: some View {
-        Button {
-            draft = milliseconds
-            editing = true
-        } label: {
-            Label(label(milliseconds), systemImage: "clock.arrow.2.circlepath")
-                .font(.subheadline).monospacedDigit().fixedSize()
-        }.accessibilityLabel("字幕时间，" + label(milliseconds))
-        .sheet(isPresented: $editing) {
-            NavigationStack {
-                VStack(spacing: 16) {
-                    Text(label(draft)).font(.title2).monospacedDigit()
-                    Slider(value: Binding(get: { Double(draft) }, set: { draft = Int($0.rounded()) }),
-                           in: -Double(limit)...Double(limit), step: 100)
-                    HStack {
-                        Button("提前 0.1 秒") { draft -= 100 }.disabled(draft <= -limit)
-                        Spacer()
-                        Button("归零") { draft = 0 }
-                        Spacer()
-                        Button("延后 0.1 秒") { draft += 100 }.disabled(draft >= limit)
-                    }.font(.subheadline)
-                }.padding().navigationTitle("字幕时间").navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { editing = false } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("应用") { milliseconds = draft; editing = false }
-                    }
-                }
-            }.presentationDetents([.height(260), .large])
-        }
-    }
-}
-
-/// 播放器由预览页持有，列表同步和 SwiftUI 重绘不会重新创建播放会话。
 private struct MediaPreview: View {
     let preview: PreviewContent
-    @State private var strategy = 0
-    @State private var height = 0
-    @State private var relay: CompatibleMedia?
-    @State private var tracks: MediaTracks?
-    @State private var audio = ""
-    @State private var subtitle = ""
-    @State private var subtitleOffset = 0
     @State private var position: Double = 0
     @State private var shouldPlay = true
     @State private var restoring = false
-    @State private var opening: Task<Void, Never>?
     @State private var speed: Float = 1
-    @State private var mode = "原片"
     @State private var stream: MediaStream?
     @State private var player: AVPlayer?
     @State private var errorMessage: String?
@@ -1434,36 +1449,9 @@ private struct MediaPreview: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Picker("播放方式", selection: $strategy) {
-                Text("自动").tag(0)
-                Text("原片").tag(1)
-                Text("兼容").tag(2)
-            }.pickerStyle(.segmented).padding(.horizontal)
-            if let tracks, strategy != 1, tracks.audio.count > 1 || !tracks.subtitles.isEmpty {
-                HStack(spacing: 16) {
-                    if tracks.audio.count > 1 {
-                        trackMenu("音轨", "speaker.wave.2", "默认音轨", tracks.audio, $audio)
-                    }
-                    if !tracks.subtitles.isEmpty {
-                        trackMenu("字幕", "captions.bubble", "关闭字幕", tracks.subtitles,
-                                  Binding(get: { subtitle }, set: { value in
-                                      if subtitle != value { subtitleOffset = 0; subtitle = value }
-                                  }))
-                        if !subtitle.isEmpty, let limit = tracks.subtitleOffsetLimitMs, limit >= 100 {
-                            CaptionTiming(milliseconds: $subtitleOffset, limit: min(30000, limit) / 100 * 100)
-                        }
-                    }
-                }.padding(.horizontal)
-            }
             HStack {
-                Text(mode).font(.caption).foregroundStyle(.secondary)
+                Text("原片").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                if preview.kind.name == "Video" && strategy != 1 {
-                    Picker("画质", selection: $height) {
-                        Text("自动画质").tag(0)
-                        ForEach([1080, 720, 480], id: \.self) { Text("\($0)p").tag($0) }
-                    }
-                }
                 Picker("倍速", selection: $speed) {
                     ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { Text("\($0, specifier: "%g")×").tag($0) }
                 }
@@ -1487,14 +1475,6 @@ private struct MediaPreview: View {
             }
             }
         }
-        .task {
-            guard let url = URL(string: preview.streamUrl),
-                  let probe = try? CompatibleMedia(url: url, token: preview.bearerToken,
-                                                   fingerprint: preview.certificateFingerprint) else { return }
-            defer { probe.stop() }
-            if let result = try? await probe.tracks(), !Task.isCancelled { tracks = result }
-        }
-        .onChange(of: "\(strategy):\(height):\(audio):\(subtitle):\(subtitleOffset)") { _ in start() }
         .onChange(of: speed) { value in
             player?.defaultRate = value
             if player?.timeControlStatus == .playing { player?.rate = value }
@@ -1511,27 +1491,9 @@ private struct MediaPreview: View {
         }
     }
 
-    private func trackMenu(_ title: String, _ icon: String, _ empty: String,
-                           _ choices: [MediaTracks.Track], _ selected: Binding<String>) -> some View {
-        Menu {
-            Picker(title, selection: selected) {
-                Text(empty).tag("")
-                ForEach(choices) { Text($0.label).tag($0.id) }
-            }
-        } label: {
-            Label(choices.first { $0.id == selected.wrappedValue }?.label ?? empty, systemImage: icon)
-                .font(.subheadline).lineLimit(1).frame(maxWidth: .infinity)
-        }.accessibilityLabel(title)
-    }
-
     private func start() {
         stop()
         errorMessage = nil
-        if strategy == 2 || (strategy == 0 && (height > 0 || !audio.isEmpty || !subtitle.isEmpty)) {
-            startCompatible(force: strategy == 2 || height > 0)
-            return
-        }
-        mode = "原片"
         do {
             guard let url = URL(string: preview.streamUrl) else { throw MediaFailure("播放地址无效") }
             let source = try MediaStream(url: url, fileName: preview.fileName, token: preview.bearerToken,
@@ -1539,30 +1501,6 @@ private struct MediaPreview: View {
             stream = source
             play(AVPlayerItem(asset: source.asset))
         } catch { fail(error) }
-    }
-
-    private func startCompatible(force: Bool) {
-        stop()
-        mode = "兼容播放"
-        errorMessage = nil
-        opening = Task { @MainActor in
-            do {
-                try Task.checkCancellation()
-                guard let endpoint = URL(string: preview.streamUrl) else { throw MediaFailure("播放地址无效") }
-                let bridge = try CompatibleMedia(url: endpoint, token: preview.bearerToken, fingerprint: preview.certificateFingerprint)
-                relay = bridge
-                let localURL = try await bridge.open(height: height, force: force, audio: Int(audio),
-                                                     subtitle: subtitle, revision: tracks?.revision ?? "",
-                                                     subtitleOffsetMs: subtitleOffset)
-                guard !Task.isCancelled, relay === bridge else { bridge.stop(); return }
-                mode = bridge.mode == "remux" ? "无损转封装" : (bridge.mode == "audio" ? "音轨转换" : "视频转码")
-                play(AVPlayerItem(url: localURL))
-            } catch {
-                if Task.isCancelled { return }
-                errorMessage = MediaFailure.describe(error)
-                stop()
-            }
-        }
     }
 
     private func play(_ item: AVPlayerItem) {
@@ -1609,18 +1547,13 @@ private struct MediaPreview: View {
         watchdog?.cancel()
         buffering = true
         watchdog = Task { @MainActor in
-            do { try await Task.sleep(nanoseconds: relay == nil ? 20_000_000_000 : 55_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
             guard player === current, buffering, current.timeControlStatus != .playing else { return }
             fail(URLError(.timedOut))
         }
     }
 
     private func fail(_ error: Error?) {
-        if strategy == 0, height == 0, let source = stream, source.lastFailure == nil,
-           let cause = error as NSError?, cause.domain == AVFoundationErrorDomain {
-            startCompatible(force: false)
-            return
-        }
         errorMessage = stream?.lastFailure ?? MediaFailure.describe(error ?? mobileError("播放失败"))
         stop()
     }
@@ -1644,10 +1577,6 @@ private struct MediaPreview: View {
         player = nil
         stream?.stop()
         stream = nil
-        opening?.cancel()
-        opening = nil
-        relay?.stop()
-        relay = nil
     }
 }
 

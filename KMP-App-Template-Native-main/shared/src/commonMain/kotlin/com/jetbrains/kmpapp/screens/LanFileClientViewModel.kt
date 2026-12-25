@@ -354,6 +354,12 @@ class LanFileClientViewModel(
         }
     }
 
+    private var downloadDirectory: String? = null
+
+    fun setDestination(path: String?) {
+        downloadDirectory = path
+    }
+
     fun downloadFile(item: FileItem) {
         enqueueDownloadAction {
             require(!item.isFolder) { "文件夹请使用打包 ZIP 下载" }
@@ -612,7 +618,7 @@ class LanFileClientViewModel(
             updateDownloadTask(task.id) {
                 it.copy(completedItems = index, message = "正在下载 ${item.name}")
             }
-            val downloaded = repository.download(server, item)
+            val downloaded = repository.download(server, item, downloadDirectory)
             lastDownloaded = downloaded
             updateDownloadTask(task.id) {
                 it.copy(
@@ -636,7 +642,7 @@ class LanFileClientViewModel(
         updateDownloadTask(task.id) {
             it.copy(message = "正在让服务器打包 ${task.items.size} 项")
         }
-        val downloaded = repository.downloadZip(server, task.items)
+        val downloaded = repository.downloadZip(server, task.items, downloadDirectory)
         val summary = "已下载 ZIP：${downloaded.fileName}"
         completeDownloadTask(task, downloaded, summary)
     }
