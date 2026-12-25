@@ -238,10 +238,10 @@ struct ListView: View {
                 if let preview = viewModel.state.preview {
                     let rights = state.files.first(where: { $0.rootId == preview.rootId && $0.path == preview.path })?.rights
                     Group {
-                        if preview.kind.name == "Image" || preview.kind.name == "Video" {
+                        if preview.kind.name == "Image" {
                             let item = state.files.first { $0.rootId == preview.rootId && $0.path == preview.path }
                             let next = viewModel.adjacentPhoto(step: 1)
-                            OriginalViewer(preview: preview, previous: viewModel.adjacentPhoto(step: -1), next: next,
+                            PhotoViewer(preview: preview, previous: viewModel.adjacentPhoto(step: -1), next: next,
                                            move: { viewModel.previewFile(item: $0) }, close: viewModel.closePreview,
                                            placeholder: item.flatMap { covers.get($0) })
                                 .task(id: next) {
@@ -256,6 +256,11 @@ struct ListView: View {
                                         covers.put(UIImage(cgImage: image), next)
                                     } catch { return }
                                 }
+                        } else if preview.kind.name == "Video" {
+                            MediaPreview(preview: preview, closeVideo: viewModel.closePreview,
+                                         protectedVideo: state.protectedView, viewer: state.viewerLabel)
+                                .id(preview.streamUrl)
+                                .accessibilityAction(.escape, viewModel.closePreview)
                         } else {
                             PreviewSheet(preview: preview,
                                          allowExternal: rights?.download == true && rights?.requireApproval == false && !state.protectedView,
@@ -1316,7 +1321,7 @@ private struct ZoomPhoto: UIViewRepresentable {
     }
 }
 
-private struct OriginalViewer: View {
+private struct PhotoViewer: View {
     let preview: PreviewContent
     let previous: FileItem?
     let next: FileItem?
@@ -1342,15 +1347,10 @@ private struct OriginalViewer: View {
                     }.accessibilityLabel("全屏")
                 }.padding(.horizontal, 8)
             }
-            Group {
-                if preview.kind.name == "Video" {
-                    MediaPreview(preview: preview, immersive: immersive)
-                } else {
-                    AuthenticatedDocumentPreview(preview: preview, placeholder: placeholder, step: step,
-                                                 toggle: { immersive.toggle() })
-                        .id(preview.streamUrl)
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            AuthenticatedDocumentPreview(preview: preview, placeholder: placeholder, step: step,
+                                         toggle: { immersive.toggle() })
+                .id(preview.streamUrl)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             if !immersive && (previous != nil || next != nil) {
                 HStack(spacing: 48) {
                     Button { step(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
@@ -1905,9 +1905,75 @@ private func shortFingerprint(_ fingerprint: String) -> String {
     return "\(String(formatted.prefix(23)))...\(String(formatted.suffix(23)))"
 }
 
+// AVKit owns both sides of the fullscreen transition. Never layer app buttons over its controls.
+private struct InlineVideo: UIViewControllerRepresentable {
+    let player: AVPlayer
+    let onRemove: () -> Void
+    let protectedVideo: Bool
+    let viewer: String
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.showsPlaybackControls = true
+        controller.videoGravity = .resizeAspect
+        controller.view.backgroundColor = .black
+        controller.view.clipsToBounds = true
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        controller.allowsPictureInPicturePlayback = !protectedVideo
+        player.allowsExternalPlayback = !protectedVideo
+        if controller.player !== player { controller.player = player }
+        // The SwiftUI parent stays behind when AVKit enters fullscreen.
+        if let overlay = controller.contentOverlayView {
+            context.coordinator.update(in: overlay, enabled: protectedVideo, viewer: viewer)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onRemove: onRemove) }
+
+    @MainActor
+    final class Coordinator {
+        let onRemove: () -> Void
+        init(onRemove: @escaping () -> Void) { self.onRemove = onRemove }
+
+        private var protection: UIHostingController<AnyView>?
+        private var label: String?
+
+        func update(in overlay: UIView, enabled: Bool, viewer: String) {
+            guard enabled else {
+                protection?.view.removeFromSuperview()
+                protection = nil
+                label = nil
+                return
+            }
+            if protection?.view.superview === overlay && label == viewer { return }
+            protection?.view.removeFromSuperview()
+            let shield = Color.clear.modifier(ScreenProtection(enabled: true, viewer: viewer))
+            let host = UIHostingController(rootView: AnyView(shield))
+            host.view.backgroundColor = .clear
+            host.view.isUserInteractionEnabled = false
+            host.view.frame = overlay.bounds
+            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            overlay.addSubview(host.view)
+            protection = host
+            label = viewer
+        }
+    }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
+        controller.player?.pause()
+        controller.player = nil
+        coordinator.onRemove()
+    }
+}
+
 private struct MediaPreview: View {
     let preview: PreviewContent
-    var immersive = false
+    var closeVideo: (() -> Void)? = nil
+    var protectedVideo = false
+    var viewer = ""
     @State private var position: Double = 0
     @State private var shouldPlay = true
     @State private var restoring = false
@@ -1921,39 +1987,62 @@ private struct MediaPreview: View {
     @State private var playback: NSKeyValueObservation?
 
     var body: some View {
-        VStack(spacing: 8) {
-            if !immersive { HStack {
-                Text("原片").font(.caption).foregroundStyle(.secondary)
-                Spacer()
+        VStack(spacing: closeVideo == nil ? 8 : 0) {
+            HStack(spacing: 8) {
+                if let closeVideo {
+                    Button(action: closeVideo) {
+                        Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.accessibilityLabel("关闭预览").keyboardShortcut(.cancelAction)
+                    Text(preview.fileName).font(.headline).lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text("原片").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
                 Picker("倍速", selection: $speed) {
                     ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { Text("\($0, specifier: "%g")×").tag($0) }
-                }
-            }.padding(.horizontal) }
+                }.fixedSize()
+            }
+            .padding(.horizontal, closeVideo == nil ? 16 : 8)
+            .fixedSize(horizontal: false, vertical: true)
+            .zIndex(1)
             ZStack {
-            if let errorMessage {
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle").font(.title)
-                    Text(errorMessage).multilineTextAlignment(.center)
-                    Button("重试", action: start).buttonStyle(.borderedProminent)
-                }.padding()
-            } else if let player {
-                VideoPlayer(player: player)
-                if preview.kind.name == "Audio" {
-                    Image(systemName: "waveform").font(.largeTitle).foregroundStyle(.white)
-                        .offset(y: -65).allowsHitTesting(false)
+                if let errorMessage {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle").font(.title)
+                        Text(errorMessage).multilineTextAlignment(.center)
+                        Button("重试", action: start).buttonStyle(.borderedProminent)
+                    }.padding()
+                } else if let player {
+                    if closeVideo != nil {
+                        InlineVideo(player: player, onRemove: {
+                            if self.player === player { stop() }
+                        }, protectedVideo: protectedVideo, viewer: viewer)
+                        .id(ObjectIdentifier(player))
+                    } else {
+                        VideoPlayer(player: player)
+                        Image(systemName: "waveform").font(.largeTitle).foregroundStyle(.white)
+                            .offset(y: -65).allowsHitTesting(false)
+                    }
+                    if buffering { ProgressView().tint(.white).allowsHitTesting(false) }
+                } else {
+                    ProgressView("正在准备媒体")
                 }
-                if buffering { ProgressView().tint(.white).allowsHitTesting(false) }
-            } else {
-                ProgressView("正在准备媒体")
             }
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .contentShape(Rectangle())
         }
+        .background { if closeVideo != nil { Color.black.ignoresSafeArea() } }
+        .foregroundStyle(closeVideo == nil ? Color.primary : Color.white)
+        .tint(closeVideo == nil ? Color.accentColor : Color.white)
         .onChange(of: speed) { value in
             player?.defaultRate = value
             if player?.timeControlStatus == .playing { player?.rate = value }
         }
-        .onAppear(perform: start)
-        .onDisappear(perform: stop)
+        // AVKit may cover the parent while the same player is fullscreen.
+        // Tear video down only when SwiftUI removes its controller, never on rotation.
+        .onAppear { if player == nil && errorMessage == nil { start() } }
+        .onDisappear { if closeVideo == nil { stop() } }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
             guard let item = note.object as? AVPlayerItem, player?.currentItem === item else { return }
             fail(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
