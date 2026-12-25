@@ -2076,9 +2076,13 @@ private struct NativeVideo: UIViewControllerRepresentable {
         private var label: String?
         private var protectedVideo = false
         private var viewer = ""
+        private var inPicture = false
+        private var restoringPicture = false
+        private var previousAudio: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            guard !inPicture else { return }
             // A full-screen UIKit dismissal (including Done) exposes the presenting view again.
             if let controller, controller.presentingViewController == nil || controller.isBeingDismissed {
                 finish()
@@ -2088,6 +2092,10 @@ private struct NativeVideo: UIViewControllerRepresentable {
         }
 
         func update(preview next: PreviewContent?, protectedVideo: Bool, viewer: String) {
+            if protectedVideo && inPicture {
+                finish()
+                return
+            }
             self.protectedVideo = protectedVideo
             self.viewer = viewer
             guard let next else {
@@ -2119,6 +2127,18 @@ private struct NativeVideo: UIViewControllerRepresentable {
             }
             video.delegate = self
             controller = video
+            let audio = AVAudioSession.sharedInstance()
+            previousAudio = (audio.category, audio.mode, audio.categoryOptions)
+            do {
+                try audio.setCategory(.playback, mode: .moviePlayback)
+                try audio.setActive(true)
+            } catch {
+                // 音频路由不可用时仍允许系统按原配置播放。
+                if let saved = previousAudio {
+                    try? audio.setCategory(saved.0, mode: saved.1, options: saved.2)
+                }
+                previousAudio = nil
+            }
             let session = VideoPlayback()
             playback = session
             video.player = session.player
@@ -2152,14 +2172,49 @@ private struct NativeVideo: UIViewControllerRepresentable {
         }
 
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            if presentationController.presentedViewController === controller { finish() }
+            if !inPicture && presentationController.presentedViewController === controller { finish() }
         }
 
+        // 保留原控制器，恢复全屏时复用同一条已认证的播放流。
         nonisolated func playerViewControllerShouldAutomaticallyDismissAtPictureInPictureStart(
             _ playerViewController: AVPlayerViewController
         ) -> Bool { false }
 
+        func playerViewControllerWillStartPictureInPicture(_ video: AVPlayerViewController) {
+            guard video === controller else { return }
+            inPicture = true
+            restoringPicture = false
+        }
+
+        func playerViewController(_ video: AVPlayerViewController,
+                                  failedToStartPictureInPictureWithError error: Error) {
+            if video === controller { inPicture = false }
+        }
+
+        func playerViewController(_ video: AVPlayerViewController,
+                                  restoreUserInterfaceForPictureInPictureStopWithCompletionHandler done: @escaping @Sendable (Bool) -> Void) {
+            guard video === controller, !protectedVideo, preview != nil else { done(false); return }
+            restoringPicture = true
+            if video.presentingViewController != nil {
+                done(true)
+            } else if viewIfLoaded?.window != nil && presentedViewController == nil {
+                present(video, animated: false) { done(true) }
+            } else {
+                restoringPicture = false
+                done(false)
+            }
+        }
+
+        func playerViewControllerDidStopPictureInPicture(_ video: AVPlayerViewController) {
+            guard video === controller else { return }
+            inPicture = false
+            if !restoringPicture { finish() }
+            restoringPicture = false
+        }
+
         func finish(notify: Bool = true) {
+            inPicture = false
+            restoringPicture = false
             let video = controller
             controller = nil
             preview = nil
@@ -2168,6 +2223,12 @@ private struct NativeVideo: UIViewControllerRepresentable {
             video?.delegate = nil
             video?.presentationController?.delegate = nil
             video?.player = nil
+            if let saved = previousAudio {
+                previousAudio = nil
+                let audio = AVAudioSession.sharedInstance()
+                try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+                try? audio.setCategory(saved.0, mode: saved.1, options: saved.2)
+            }
             protection?.view.removeFromSuperview()
             protection = nil
             label = nil

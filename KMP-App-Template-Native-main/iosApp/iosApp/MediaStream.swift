@@ -6,6 +6,36 @@ import ImageIO
 import Security
 import UniformTypeIdentifiers
 
+/// 用单调时钟与实际播放时间判断停滞。缓冲字节增加或界面显示播放中都不代表时间轴前进。
+struct PlaybackProgress {
+    enum Action { case none, resume, reposition, fail }
+    private var lastTime: Double?
+    private var since = 0.0
+    private var resumed = false
+    private var repositioned = false
+
+    mutating func sample(now: Double, time: Double, active: Bool, ahead: Double) -> Action {
+        guard active, time.isFinite else { self = Self(); return .none }
+        guard let previous = lastTime, abs(time - previous) < 0.04 else {
+            self = Self()
+            lastTime = time
+            since = now
+            return .none
+        }
+        let elapsed = now - since
+        if elapsed >= 20 { return .fail }
+        if elapsed >= 5, !repositioned {
+            repositioned = true
+            return .reposition
+        }
+        if elapsed >= 1.5, !resumed, !repositioned, ahead >= 0.4 {
+            resumed = true
+            return .resume
+        }
+        return .none
+    }
+}
+
 /// 首帧继续立即播放。在起播后限制正片预读跨度，避免 AVFoundation 远端探读挤掉另一轨。
 @MainActor
 final class VideoPlayback {
@@ -22,7 +52,9 @@ final class VideoPlayback {
     private var status: NSKeyValueObservation?
     private var control: NSKeyValueObservation?
     private var failed: NSObjectProtocol?
+    private var jumped: NSObjectProtocol?
     private var timeout: Task<Void, Never>?
+    private var clockMonitor: Task<Void, Never>?
     private var resumePosition: CMTime = .zero
     private var resumeRate: Float = 1
     private var preparing = false
@@ -59,6 +91,10 @@ final class VideoPlayback {
                 }
             }
             player.replaceCurrentItem(with: item)
+            jumped = NotificationCenter.default.addObserver(forName: .AVPlayerItemTimeJumped,
+                                                            object: item, queue: .main) { [weak source] _ in
+                source?.resetReadHeads()
+            }
             watch(item)
         } catch { fail(error) }
     }
@@ -85,7 +121,42 @@ final class VideoPlayback {
             player.playImmediately(atRate: resumeRate)
             // 这是播放中的目标而非起播门槛。以 40 Mbps 计，12 秒约为 60 MB。
             item.preferredForwardBufferDuration = 12
+            monitorProgress(item)
             if player.timeControlStatus == .waitingToPlayAtSpecifiedRate { watch(item) }
+        }
+    }
+
+    /// 时间轴改变会重置计时；暂停、外部投屏或接近片尾时不主动接管播放。
+    private func monitorProgress(_ item: AVPlayerItem) {
+        clockMonitor?.cancel()
+        clockMonitor = Task { @MainActor [weak self, weak item] in
+            var progress = PlaybackProgress()
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+                guard let self, let item, self.player.currentItem === item else { return }
+                let player = self.player
+                let position = player.currentTime()
+                let rate = player.rate > 0 ? player.rate : player.defaultRate
+                let active = player.timeControlStatus != .paused && rate > 0 &&
+                    !player.isExternalPlaybackActive && item.status == .readyToPlay &&
+                    position.seconds >= 0 && item.duration.seconds - position.seconds > 0.15
+                let ahead = item.loadedTimeRanges.map(\.timeRangeValue)
+                    .filter { CMTimeRangeContainsTime($0, time: position) }
+                    .map { $0.end.seconds - position.seconds }.max() ?? 0
+                switch progress.sample(now: ProcessInfo.processInfo.systemUptime, time: position.seconds,
+                                       active: active, ahead: ahead) {
+                case .none: break
+                case .resume:
+                    player.playImmediately(atRate: rate)
+                case .reposition:
+                    // 只重建当前位置的解复用请求，不跳帧、不重建认证会话、不在异步回调中强制播放。
+                    self.stream?.resetReadHeads()
+                    player.seek(to: position, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+                case .fail:
+                    self.fail(MediaFailure("播放进度停滞，请重试或下载原文件播放"))
+                    return
+                }
+            }
         }
     }
 
@@ -121,6 +192,8 @@ final class VideoPlayback {
     }
 
     func stop() {
+        clockMonitor?.cancel()
+        clockMonitor = nil
         timeout?.cancel()
         timeout = nil
         status?.invalidate()
@@ -129,6 +202,8 @@ final class VideoPlayback {
         control = nil
         if let failed { NotificationCenter.default.removeObserver(failed) }
         failed = nil
+        if let jumped { NotificationCenter.default.removeObserver(jumped) }
+        jumped = nil
         preparing = false
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -266,6 +341,8 @@ struct MediaReadPlan {
     mutating func reduceMemory() {
         constrained = true
     }
+
+    mutating func resetHeads() { heads.removeAll() }
 }
 
 /// 单会话匿名文件，按完整块复用固定槽。仅在独立串行 I/O 队列上读写，绝不跨文件或跨重试。
@@ -388,7 +465,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private var deliveredRanges = MediaByteRanges()
     private var nextTurn: [ObjectIdentifier: TimeInterval] = [:]
     var deliveredBytes: Int64 { queue.sync { delivered } }
-    // 仅保留当前播放会话的顺序区间，不写磁盘。每个请求只返回自己要求的字节。
+    // 读取窗口只属于当前播放会话，回读块仅按授权写入会话临时缓存。
     private var windows: [Window] = []
     private var pending: [AVAssetResourceLoadingRequest] = []
     private final class Window {
@@ -551,6 +628,22 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
     private var pumpQueued = false
     private var replayQueued = false
 
+    /// 拖动后仅放弃无请求依赖的推测读取。已收完整块、版本校验和仍在交付的两轨都保留。
+    func resetReadHeads() {
+        queue.async { [weak self] in
+            guard let self, self.prefetchEnabled, let total = self.length else { return }
+            self.plan.resetHeads()
+            let keep = self.demandedWindows()
+            self.windows.removeAll { window in
+                guard !window.demanded, window.next < window.limit,
+                      !keep.contains(ObjectIdentifier(window)) else { return false }
+                window.task?.cancel()
+                return true
+            }
+            self.pump(total)
+        }
+    }
+
     // 命中大块预读时给 AVFoundation 留出取消旧读取、提交跳转的机会。
     private func continueReading(_ total: Int64) {
         guard !pumpQueued else { return }
@@ -700,6 +793,8 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             nextTurn = nextTurn.filter { key, _ in pending.contains { ObjectIdentifier($0) == key } }
         }
         var needed = demandedWindows()
+        var advanced = false
+        var deferred = false
         for loading in pending.reversed() {
             guard let data = loading.dataRequest else { continue }
             let end = data.requestsAllDataToEndOfResource ? total :
@@ -722,7 +817,10 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             var budget: Int64 = pace ? 64 * 1024 : 192 * 1024
             while cursor < end {
                 if budget == 0 || loading.isCancelled || loading.isFinished { break }
-                guard let hit = window(at: cursor, total: total, keeping: needed) else { break }
+                guard let hit = window(at: cursor, total: total, keeping: needed) else {
+                    deferred = true
+                    break
+                }
                 if cursor >= hit.next {
                     needed.insert(ObjectIdentifier(hit))
                     break
@@ -742,6 +840,7 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
                 delivered &+= count
                 cursor += count
             }
+            if cursor > initial { advanced = true }
             if cursor == end {
                 nextTurn.removeValue(forKey: key)
                 if !loading.isCancelled && !loading.isFinished { loading.finishLoading() }
@@ -755,6 +854,8 @@ final class MediaStream: NSObject, AVAssetResourceLoaderDelegate, URLSessionData
             }
         }
         pending.removeAll { $0.isCancelled || $0.isFinished }
+        // 同一轮内已读完的窗口仍在 needed 内。仅在有交付进展时再调度，避免空转等待。
+        if advanced && deferred { continueReading(total) }
         guard prefetchEnabled else { return }
 
         // 两个独立前沿各预读一块。不能把同一轨上隔一块的两次回读当成两条轨。

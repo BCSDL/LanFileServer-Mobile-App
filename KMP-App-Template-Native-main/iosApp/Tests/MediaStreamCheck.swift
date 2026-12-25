@@ -40,9 +40,60 @@ struct MediaStreamCheck {
         log("SESSION CACHE / CAP / PERMISSIONS PASS")
     }
 
+    static func checkClock() {
+        var clock = PlaybackProgress()
+        precondition(clock.sample(now: 0, time: 1322, active: true, ahead: 3) == .none)
+        precondition(clock.sample(now: 1.5, time: 1322, active: true, ahead: 0) == .none)
+        precondition(clock.sample(now: 2, time: 1322, active: true, ahead: 3) == .resume)
+        precondition(clock.sample(now: 3, time: 1322, active: true, ahead: 3) == .none)
+        precondition(clock.sample(now: 5, time: 1322, active: true, ahead: 3) == .reposition)
+        precondition(clock.sample(now: 9, time: 1322, active: true, ahead: 3) == .none)
+        precondition(clock.sample(now: 20, time: 1322, active: true, ahead: 3) == .fail)
+        precondition(clock.sample(now: 21, time: 1322, active: false, ahead: 3) == .none)
+        precondition(clock.sample(now: 80, time: 1322, active: false, ahead: 3) == .none)
+        for sec in 0...25 {
+            precondition(clock.sample(now: Double(81 + sec), time: 1322 + Double(sec)/2, active: true, ahead: 4) == .none)
+        }
+        precondition(clock.sample(now: 114, time: 1320, active: true, ahead: 3) == .none)
+        log("CLOCK FREEZE / PAUSE / SEEK / BOUNDED RECOVERY PASS")
+    }
+
+    @MainActor
+    static func checkBlack(_ url: String, pin: String) async throws {
+        let session = VideoPlayback()
+        var issue: String?
+        session.onFailure = { issue = $0 }
+        session.start(url: url + "black", fileName: "black.mp4", token: "sample-only", fingerprint: pin)
+        defer { session.stop() }
+        let player = session.player
+        for _ in 0..<200 {
+            if issue != nil || player.currentTime().seconds > 0 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard issue == nil, player.currentTime().seconds > 0 else {
+            throw MediaFailure(issue ?? "Tail index video could not start")
+        }
+        for rate: Float in [1, 2] {
+            player.pause()
+            await player.seek(to: CMTime(seconds: 20, preferredTimescale: 600),
+                              toleranceBefore: .zero, toleranceAfter: .zero)
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            precondition(player.rate == 0 && abs(player.currentTime().seconds - 20) < 0.1)
+            player.playImmediately(atRate: rate)
+            for _ in 0..<90 {
+                try await Task.sleep(nanoseconds: 250_000_000)
+                if issue != nil || player.currentTime().seconds >= 35 { break }
+            }
+            guard issue == nil, player.rate == rate, player.currentTime().seconds >= 35 else {
+                throw MediaFailure(issue ?? "Playback stopped inside black interval at \(player.currentTime().seconds)")
+            }
+            log("BLACK 12.6s / TAIL INDEX / 5.65 GB SEPARATION / SEEK \(rate)x PASS")
+        }
+    }
+
     @MainActor
     static func main() async throws {
-        DispatchQueue.global().asyncAfter(deadline: .now() + 210) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 270) {
             log("Media verification timed out")
             exit(1)
         }
@@ -75,6 +126,8 @@ struct MediaStreamCheck {
         precondition(plan.protects(100 * block) && !plan.protects(60 * block))
         plan.reduceMemory()
         precondition(plan.slots == 8)
+        plan.resetHeads()
+        precondition(plan.heads.isEmpty && plan.slots == 8)
         let paced = (0..<1024).filter {
             MediaReadPlan.paceReplay(openEnded: true, repeated: true, advanced: Int64($0) * 65536, remaining: 2 * block)
         }
@@ -82,6 +135,7 @@ struct MediaStreamCheck {
         precondition(!MediaReadPlan.paceReplay(openEnded: false, repeated: true, advanced: 0, remaining: 2 * block))
         precondition(!MediaReadPlan.paceReplay(openEnded: true, repeated: false, advanced: 0, remaining: 2 * block))
         log("DUAL READ FRONTIERS / PRESSURE PASS")
+        checkClock()
         checkSessionCache()
         let pin = CommandLine.arguments[1]
         let url = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2."
@@ -123,6 +177,7 @@ struct MediaStreamCheck {
             precondition(player.rate == 0 && player.currentItem == nil && failure == nil)
             log("VIDEO START / SPEED / CLOSE PASS \(ext), clock advancing within \(ms) ms")
         }
+        try await checkBlack(url, pin: pin)
         // Force a watchdog failure while the server is holding an unanswered request.
         let stalled = VideoPlayback(watchInterval: 3_000_000_000)
         var timeoutMessage: String?

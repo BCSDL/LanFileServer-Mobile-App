@@ -5,6 +5,7 @@ import { openSync, closeSync, writeSync, appendFileSync, writeFileSync, createRe
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 const dir = mkdtempSync(join(tmpdir(), 'lan-media-'));
 process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
@@ -143,6 +144,85 @@ if (process.argv.includes('--apple')) {
     samples.set('apart', { path: long, mime: 'video/mp4', size: dest });
 }
 
+// A tail index, distant video and AAC chunks, and a low-byte-rate black interval.
+// Serve the large free boxes virtually: never allocate a multi-GiB test file.
+if (process.argv.includes('--apple') || process.argv.includes('--split')) {
+    const path = join(dir, 'black.mp4');
+    execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=60',
+        '-f', 'lavfi', '-i', 'anoisesrc=color=pink:amplitude=0.01:seed=313:sample_rate=44100',
+        '-t', '46', '-vf', "drawbox=color=black:t=fill:enable='between(t,21,33.6)'",
+        '-c:v', 'libx264', '-profile:v', 'main', '-preset', 'veryfast', '-bf', '2', '-g', '150',
+        '-pix_fmt', 'yuv420p', '-crf', '17', '-c:a', 'aac', '-b:a', '192k', path]);
+    const bytes = readFileSync(path);
+    const far = 5651129711;
+    const box = (name, body) => {
+        const head = Buffer.alloc(8);
+        head.writeUInt32BE(body.length + 8);
+        head.write(name, 4);
+        return Buffer.concat([head, body]);
+    };
+    const chunks = [];
+    let shifted = false;
+    function rewrite(begin, end, videoTrack = false) {
+        const parts = [];
+        for (let p = begin; p < end;) {
+            const size = bytes.readUInt32BE(p);
+            if (size < 8 || p + size > end) throw Error('Bad synthetic box');
+            const name = bytes.toString('ascii', p + 4, p + 8);
+            if (name === 'hdlr') videoTrack = bytes.toString('ascii', p + 16, p + 20) === 'vide';
+            if (['moov','trak','mdia','minf','stbl'].includes(name)) {
+                parts.push(box(name, rewrite(p + 8, p + size, videoTrack)));
+            } else if (name === 'stco' && videoTrack) {
+                const count = bytes.readUInt32BE(p + 12);
+                const table = Buffer.alloc(8 + count * 8);
+                table.writeUInt32BE(count, 4);
+                for (let n = 0; n < count; n++) {
+                    const offset = bytes.readUInt32BE(p + 16 + n * 4);
+                    table.writeBigUInt64BE(BigInt(offset + far), 8 + 8 * n);
+                }
+                parts.push(box('co64', table));
+                shifted = true;
+            } else {
+                parts.push(bytes.subarray(p, p + size));
+            }
+            p += size;
+        }
+        return Buffer.concat(parts);
+    }
+    const start = bytes.indexOf('mdat') - 4;
+    const index = start + bytes.readUInt32BE(start);
+    if (start < 0 || bytes.toString('ascii', index + 4, index + 8) !== 'moov') throw Error('Expected tail index');
+    const moov = rewrite(index, bytes.length);
+    if (!shifted) throw Error('Missing video offsets');
+    chunks.push([0, bytes.subarray(0, index)]);
+    for (let offset = index; offset < far + start;) {
+        const filler = Buffer.alloc(8);
+        const size = Math.min(3 * 1024 ** 3, far + start - offset);
+        filler.writeUInt32BE(size);
+        filler.write('free', 4);
+        chunks.push([offset, filler]);
+        offset += size;
+    }
+    chunks.push([far + start, bytes.subarray(start, index)], [far + index, moov]);
+    function* range(first, last) {
+        for (const [pos, body] of chunks) {
+            if (first > last) break;
+            if (pos + body.length <= first) continue;
+            while (first < pos && first <= last) {
+                const size = Math.min(pos - first, last - first + 1, 65536);
+                yield Buffer.alloc(size);
+                first += size;
+            }
+            while (first < pos + body.length && first <= last) {
+                const size = Math.min(pos + body.length - first, last - first + 1, 65536);
+                yield body.subarray(first - pos, first - pos + size);
+                first += size;
+            }
+        }
+    }
+    samples.set('black', { range, mime: 'video/mp4', size: far + index + moov.length });
+}
+
 const art = join(dir, 'with-art.mp3');
 execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-i', samples.get('mp3').path,
     '-i', samples.get('mp4').path, '-map', '0:a:0', '-map', '1:v:0', '-frames:v', '1',
@@ -194,7 +274,7 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
         return done(429);
     }
     res.setHeader('Accept-Ranges', 'bytes');
-    if (ext === 'apart' || ext === 'pipeline') res.setHeader('X-LFS-Session-Cache', 'allow');
+    if (['apart', 'pipeline', 'black'].includes(ext)) res.setHeader('X-LFS-Session-Cache', 'allow');
     res.setHeader('Content-Type', file.mime);
     res.setHeader('Content-Length', last - first + 1);
     res.setHeader('ETag', payload && ext === 'changed' ? '"sample-v2"' : '"sample-v1"');
@@ -236,7 +316,8 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
             gate();
         }
     }
-    const stream = createReadStream(file.path, { start: first, end: last });
+    const stream = file.range ? Readable.from(file.range(first, last), { objectMode: false }) :
+        createReadStream(file.path, { start: first, end: last });
     if (ext === 'apart') {
         longRequests++;
         const span = [first, first];
