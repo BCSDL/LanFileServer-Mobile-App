@@ -6,43 +6,115 @@ import ImageIO
 import Security
 import UniformTypeIdentifiers
 
-/// 只补偿退出全屏时播放器产生的暂停，不改变用户主动暂停或正在播放的状态。
-struct FullscreenPlayback {
-    private let rate: Float
-    private let wasPlaying: Bool
+/// First playback starts as soon as AVFoundation can decode, without changing later buffering policy.
+@MainActor
+final class VideoPlayback {
+    static let speeds: [Float] = [0.5, 1, 1.25, 1.5, 2]
+    let player = AVPlayer()
+    var onFailure: ((String) -> Void)?
+    private var stream: MediaStream?
+    private var status: NSKeyValueObservation?
+    private var control: NSKeyValueObservation?
+    private var failed: NSObjectProtocol?
+    private var timeout: Task<Void, Never>?
+    private var resumePosition: CMTime = .zero
+    private var resumeRate: Float = 1
+    private var preparing = false
+    private var didStart = false
 
-    init(status: AVPlayer.TimeControlStatus, rate: Float, defaultRate: Float) {
-        self.wasPlaying = status == .playing
-        self.rate = status == .paused ? 0 : (rate > 0 ? rate : defaultRate)
+    func start(url: String, fileName: String, token: String, fingerprint: String) {
+        stop()
+        do {
+            guard let address = URL(string: url) else { throw MediaFailure("播放地址无效") }
+            let source = try MediaStream(url: address, fileName: fileName, token: token, fingerprint: fingerprint)
+            stream = source
+            let item = AVPlayerItem(asset: source.asset)
+            preparing = true
+            didStart = false
+            status = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                DispatchQueue.main.async { self?.itemChanged(item) }
+            }
+            control = player.observe(\.timeControlStatus, options: [.new]) { [weak self, weak item] _, _ in
+                DispatchQueue.main.async {
+                    guard let self, let item, self.player.currentItem === item, !self.preparing else { return }
+                    if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                        self.watch(item)
+                    } else {
+                        self.timeout?.cancel()
+                    }
+                }
+            }
+            failed = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
+                                                             object: item, queue: .main) { [weak self] note in
+                let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                DispatchQueue.main.async {
+                    guard let self, self.player.currentItem === item else { return }
+                    self.fail(error)
+                }
+            }
+            player.replaceCurrentItem(with: item)
+            watch(item)
+        } catch { fail(error) }
     }
 
-    func resumeRate(after status: AVPlayer.TimeControlStatus, position: Double, duration: Double) -> Float? {
-        guard rate > 0, status == .paused, position.isFinite,
-              !duration.isFinite || position < duration else { return nil }
-        return rate
-    }
-
-    /// Only bypass AVPlayer's startup wait for a running stream with data at the playhead.
-    func canContinueImmediately(empty: Bool, position: Double, ranges: [CMTimeRange]) -> Bool {
-        guard wasPlaying, !empty, position.isFinite else { return false }
-        return ranges.contains { range in
-            let end = CMTimeRangeGetEnd(range).seconds
-            return range.start.seconds <= position && position < end
+    private func itemChanged(_ item: AVPlayerItem) {
+        guard player.currentItem === item else { return }
+        if item.status == .failed { fail(item.error); return }
+        guard preparing, !didStart, item.status == .readyToPlay else { return }
+        didStart = true
+        if resumePosition.seconds > 0 {
+            player.seek(to: resumePosition) { [weak self] _ in
+                DispatchQueue.main.async { self?.begin(item) }
+            }
+        } else {
+            begin(item)
         }
     }
 
-    @MainActor
-    func resume(_ player: AVPlayer, item: AVPlayerItem, allowBuffering: Bool) {
-        guard player.currentItem === item, item.status == .readyToPlay else { return }
-        let position = player.currentTime().seconds
-        guard let rate = resumeRate(after: player.timeControlStatus, position: position,
-                                    duration: item.duration.seconds) else { return }
-        if canContinueImmediately(empty: item.isPlaybackBufferEmpty, position: position,
-                                  ranges: item.loadedTimeRanges.map(\.timeRangeValue)) {
-            player.playImmediately(atRate: rate)
-        } else if allowBuffering {
-            player.rate = rate
+    private func begin(_ item: AVPlayerItem) {
+        guard player.currentItem === item, preparing else { return }
+        preparing = false
+        timeout?.cancel()
+        if resumeRate > 0 {
+            player.playImmediately(atRate: resumeRate)
+            if player.timeControlStatus == .waitingToPlayAtSpecifiedRate { watch(item) }
         }
+    }
+
+    private func watch(_ item: AVPlayerItem) {
+        timeout?.cancel()
+        timeout = Task { @MainActor [weak self, weak item] in
+            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
+            guard let self, let item, self.player.currentItem === item,
+                  self.preparing || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+            self.fail(URLError(.timedOut))
+        }
+    }
+
+    private func fail(_ error: Error?) {
+        let message = stream?.lastFailure ?? MediaFailure.describe(error ?? MediaFailure("播放失败"))
+        if !preparing, player.currentTime().seconds.isFinite {
+            resumePosition = player.currentTime()
+            resumeRate = player.rate > 0 ? player.rate : player.defaultRate
+        }
+        stop()
+        onFailure?(message)
+    }
+
+    func stop() {
+        timeout?.cancel()
+        timeout = nil
+        status?.invalidate()
+        status = nil
+        control?.invalidate()
+        control = nil
+        if let failed { NotificationCenter.default.removeObserver(failed) }
+        failed = nil
+        preparing = false
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        stream?.stop()
+        stream = nil
     }
 }
 

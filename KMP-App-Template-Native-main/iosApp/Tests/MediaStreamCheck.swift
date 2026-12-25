@@ -14,31 +14,45 @@ struct MediaStreamCheck {
             log("Media verification timed out")
             exit(1)
         }
-        let running = FullscreenPlayback(status: .playing, rate: 1.5, defaultRate: 1)
-        let stopped = FullscreenPlayback(status: .paused, rate: 0, defaultRate: 1.5)
-        let loading = FullscreenPlayback(status: .waitingToPlayAtSpecifiedRate, rate: 0, defaultRate: 1.25)
-        precondition(running.resumeRate(after: .paused, position: 4, duration: 10) == 1.5)
-        precondition(stopped.resumeRate(after: .paused, position: 4, duration: 10) == nil)
-        precondition(loading.resumeRate(after: .paused, position: 4, duration: 10) == 1.25)
-        precondition(running.resumeRate(after: .playing, position: 4, duration: 10) == nil)
-        precondition(running.resumeRate(after: .paused, position: 10, duration: 10) == nil)
-        precondition(running.resumeRate(after: .paused, position: .nan, duration: 10) == nil)
-        let buffered = [CMTimeRange(start: .zero, duration: CMTime(value: 5, timescale: 1)),
-                        CMTimeRange(start: CMTime(value: 8, timescale: 1), duration: CMTime(value: 2, timescale: 1))]
-        precondition(running.canContinueImmediately(empty: false, position: 4, ranges: buffered))
-        precondition(!running.canContinueImmediately(empty: true, position: 4, ranges: buffered))
-        precondition(!running.canContinueImmediately(empty: false, position: 5, ranges: buffered))
-        precondition(!running.canContinueImmediately(empty: false, position: 7, ranges: buffered))
-        precondition(!running.canContinueImmediately(empty: false, position: 4, ranges: []))
-        precondition(!stopped.canContinueImmediately(empty: false, position: 4, ranges: buffered))
-        precondition(!loading.canContinueImmediately(empty: false, position: 4, ranges: buffered))
-        log("FULLSCREEN PLAYBACK STATE AND BUFFER PASS")
+        precondition(VideoPlayback.speeds == [0.5, 1, 1.25, 1.5, 2])
         let pin = CommandLine.arguments[1]
         let url = "https://127.0.0.1:19847/api/stream?rootId=test&path=%2F%E6%A0%B7%E7%89%87%20%231%2B2."
         func makeStream(_ ext: String, token: String = "sample-only", badPin: Bool = false) throws -> MediaStream {
             try MediaStream(url: URL(string: url + ext)!, fileName: "sample." + ext, token: token,
                             fingerprint: badPin ? String(repeating: "0", count: 64) : pin)
         }
+        for ext in ["mp4", "mov"] {
+            let session = VideoPlayback()
+            let start = ProcessInfo.processInfo.systemUptime
+            var failure: String?
+            session.onFailure = { failure = $0 }
+            session.start(url: url + ext, fileName: "sample." + ext, token: "sample-only", fingerprint: pin)
+            let player = session.player
+            for _ in 0..<250 {
+                if failure != nil || (player.timeControlStatus == .playing && player.currentTime().seconds > 0) { break }
+                try await Task.sleep(nanoseconds: 40_000_000)
+            }
+            guard failure == nil, player.timeControlStatus == .playing, player.currentTime().seconds > 0 else {
+                throw MediaFailure(failure ?? "Video did not start")
+            }
+            let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            precondition(player.automaticallyWaitsToMinimizeStalling)
+            player.pause()
+            player.defaultRate = 1.5
+            player.play()
+            precondition(player.rate == 1.5)
+            session.stop()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            precondition(player.rate == 0 && player.currentItem == nil && failure == nil)
+            log("VIDEO START / SPEED / CLOSE PASS \(ext), clock advancing within \(ms) ms")
+        }
+        let cancelled = VideoPlayback()
+        cancelled.onFailure = { _ in preconditionFailure("Closed player reported an error") }
+        cancelled.start(url: url + "mp4", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)
+        cancelled.stop()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        precondition(cancelled.player.currentItem == nil && cancelled.player.rate == 0)
+        log("CLOSE DURING STARTUP PASS")
         for ext in ["mp4", "mov", "cover", "mp3"] {
             let image = try await MediaStream.cover(
                 url: URL(string: url + ext)!, fileName: ext == "cover" ? "sample.mp3" : "sample." + ext,
