@@ -67,6 +67,10 @@ struct ListView: View {
         }
     }
 
+    private func didRemoveCopy(_ path: String, _ revision: String) {
+        viewModel.localCopyRemoved(path: path, revision: revision)
+    }
+
     private func releaseDirectory() {
         scopedDirectory?.stopAccessingSecurityScopedResource()
         scopedDirectory = nil
@@ -120,7 +124,7 @@ struct ListView: View {
         NavigationStack {
             FileWorkspace {
                 VStack(alignment: .leading, spacing: 14) {
-                    StatusPanel(state: state, onClear: viewModel.clearMessage)
+                    StatusPanel(state: state, onClear: viewModel.clearMessage, onRemoved: didRemoveCopy)
                     ThemePanel(
                         state: state,
                         onThemeChange: { viewModel.updateThemeMode(mode: $0) }
@@ -186,7 +190,8 @@ struct ListView: View {
                             state: state,
                             onRetry: { id in startDownload { viewModel.retryDownload(taskId: id) } },
                             onDismiss: { viewModel.dismissDownloadTask(taskId: $0) },
-                            onClearHistory: viewModel.clearDownloadHistory
+                            onClearHistory: viewModel.clearDownloadHistory,
+                            onRemoved: didRemoveCopy
                         )
                     }
                 }
@@ -382,12 +387,14 @@ private struct FileWorkspace<Settings: View, Files: View>: View {
 private struct StatusPanel: View {
     let state: LanClientUiState
     let onClear: () -> Void
+    let onRemoved: (String, String) -> Void
 
     var body: some View {
         if let error = state.error, !error.isEmpty {
-            MessageCard(text: error, path: nil, isError: true, onClear: onClear)
+            MessageCard(text: error, path: nil, revision: nil, isError: true, onClear: onClear, onRemoved: onRemoved)
         } else if !state.message.isEmpty || state.lastDownloadedPath != nil {
-            MessageCard(text: state.message, path: state.lastDownloadedPath, isError: false, onClear: onClear)
+            MessageCard(text: state.message, path: state.lastDownloadedPath, revision: state.lastDownloadedRevision,
+                        isError: false, onClear: onClear, onRemoved: onRemoved)
         }
     }
 }
@@ -395,8 +402,10 @@ private struct StatusPanel: View {
 private struct MessageCard: View {
     let text: String
     let path: String?
+    let revision: String?
     let isError: Bool
     let onClear: () -> Void
+    let onRemoved: (String, String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -405,7 +414,7 @@ private struct MessageCard: View {
                     .font(.subheadline)
             }
             if let path, !path.isEmpty {
-                DownloadActions(path: path, showLocation: true)
+                DownloadActions(path: path, revision: revision, onRemoved: onRemoved, showLocation: true)
             }
             Button("清除", action: onClear)
                 .font(.caption)
@@ -1014,6 +1023,8 @@ private struct DownloadPanel: View {
     let onRetry: (String) -> Void
     let onDismiss: (String) -> Void
     let onClearHistory: () -> Void
+    let onRemoved: (String, String) -> Void
+    @State private var expanded = false
 
     var body: some View {
         SectionCard(title: "下载") {
@@ -1048,9 +1059,9 @@ private struct DownloadPanel: View {
                             Button("重试") { onRetry(task.id) }
                         }
                         if let path = task.localPath, !path.isEmpty {
-                            DownloadActions(path: path)
+                            DownloadActions(path: path, revision: task.localRevision, onRemoved: onRemoved)
                         }
-                        Button("移除") { onDismiss(task.id) }
+                        Button("移除记录") { onDismiss(task.id) }
                             .disabled(task.status.name == "Running")
                     }
                     .font(.caption)
@@ -1066,10 +1077,13 @@ private struct DownloadPanel: View {
                         .font(.subheadline)
                         .fontWeight(.semibold)
                     Spacer()
-                    Button("清空", action: onClearHistory)
+                    if state.downloadHistory.count > 6 {
+                        Button(expanded ? "收起" : "全部") { expanded.toggle() }
+                    }
+                    Button("清空记录", action: onClearHistory)
                         .font(.caption)
                 }
-                ForEach(Array(state.downloadHistory.prefix(6)), id: \.id) { item in
+                ForEach(Array(state.downloadHistory.prefix(expanded ? state.downloadHistory.count : 6)), id: \.id) { item in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title)
@@ -1082,7 +1096,7 @@ private struct DownloadPanel: View {
                         }
                         Spacer()
                         if let path = item.localPath, !path.isEmpty {
-                            DownloadActions(path: path)
+                            DownloadActions(path: path, revision: item.localRevision, onRemoved: onRemoved)
                         }
                     }
                 }
@@ -1335,7 +1349,10 @@ private var defaultDownloadLocation: String {
 
 private struct DownloadActions: View {
     let path: String
+    let revision: String?
+    let onRemoved: (String, String) -> Void
     var showLocation = false
+    @State private var confirmingRemoval = false
     @AppStorage("download.bookmark") private var bookmark = Data()
     @State private var action: Action?
     @State private var directory: URL?
@@ -1365,15 +1382,40 @@ private struct DownloadActions: View {
                 Button("打开") { present(.open) }
                 if showLocation {
                     Button("分享") { present(.share) }
+                    Button(role: .destructive) { confirmingRemoval = true } label: {
+                        Label("删除本地副本", systemImage: "trash")
+                    }
                 } else {
-                    Button("导出") { present(.export) }
+                    Menu {
+                        Button("导出") { present(.export) }
+                        Button("删除本地副本", role: .destructive) { confirmingRemoval = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("下载文件操作")
                 }
             }
             .buttonStyle(.bordered)
         }
         .font(.caption)
-        .alert("文件已移动或目录授权失效，请在「文件」中查看或重新选择目录", isPresented: $failed) {
+        .alert("删除本地副本？", isPresented: $confirmingRemoval) {
+            Button("取消", role: .cancel) {}
+            Button("删除本地副本", role: .destructive) {
+                acquire()
+                defer { release() }
+                guard let revision, IosLocalCopy.shared.remove(path: path, revision: revision) else {
+                    failed = true
+                    return
+                }
+                onRemoved(path, revision)
+            }
+        } message: {
+            Text("\(location)\n仅删除此副本，服务器原件不变。若保存在同步目录，其他设备上的同步副本也会受影响。")
+        }
+        .alert("文件已变更或无法访问", isPresented: $failed) {
             Button("好", role: .cancel) {}
+        } message: {
+            Text("请在「文件」中搜索「\(file.lastPathComponent)」，或重新选择下载目录。")
         }
         .sheet(item: $action, onDismiss: release) { selected in
             switch selected {
@@ -1390,8 +1432,8 @@ private struct DownloadActions: View {
         .onDisappear { if action == nil { release() } }
     }
 
-    private func present(_ selected: Action) {
-        if !bookmark.isEmpty {
+    private func acquire() {
+        if !bookmark.isEmpty && directory == nil {
             var stale = false
             if let folder = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI],
                                      relativeTo: nil, bookmarkDataIsStale: &stale),
@@ -1400,6 +1442,10 @@ private struct DownloadActions: View {
                 directory = folder
             }
         }
+    }
+
+    private func present(_ selected: Action) {
+        acquire()
         guard FileManager.default.isReadableFile(atPath: path) else {
             release()
             failed = true

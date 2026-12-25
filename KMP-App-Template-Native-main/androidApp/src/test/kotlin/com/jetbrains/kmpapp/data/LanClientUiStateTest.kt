@@ -10,6 +10,23 @@ import kotlinx.serialization.json.Json
 
 class LanClientUiStateTest {
     @Test
+    fun localRemovalDoesNotClearSameNameOrNewerCopy() {
+        val path = "/local/report.pdf"
+        val history = DownloadHistoryItem("old", "report.pdf", "ok", localPath = path, localRevision = "v1")
+        val other = history.copy(id = "other", localPath = "/other/report.pdf")
+        val newer = history.copy(id = "new", localRevision = "v2")
+        val task = DownloadTask("done", "host", "report.pdf", emptyList(), DownloadTaskKind.Files,
+            status = DownloadTaskStatus.Succeeded, localPath = path, localRevision = "v1")
+        val state = LanClientUiState(downloadHistory = listOf(history, other, newer), downloadQueue = listOf(task),
+            lastDownloadedPath = path, lastDownloadedRevision = "v2")
+        val removed = state.withoutLocalCopy(path, "v1")
+        assertEquals(listOf(other, newer), removed.downloadHistory)
+        assertEquals(path, removed.lastDownloadedPath)
+        assertNull(removed.downloadQueue.single().localPath)
+        assertNull(removed.withoutLocalCopy(path, "v2").lastDownloadedPath)
+    }
+
+    @Test
     fun legacyWritesDoNotImplicitlyGrantRenameOrDelete() {
         val item = Json.decodeFromString<FileItem>("""{"path":"/a.TXT","name":"a.TXT","permission":"readwrite"}""")
         assertFalse(item.canRename)

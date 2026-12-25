@@ -7,6 +7,10 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
+import androidx.core.net.toUri
 import com.jetbrains.kmpapp.data.DownloadedFile
 import java.io.File
 import java.io.OutputStream
@@ -56,7 +60,9 @@ internal fun publish(context: Context, source: File, task: Transfer, check: () -
             while (!output.createNewFile()) output = File(dir, "${index++}-$name")
             try {
                 copy(output.outputStream())
-                return DownloadedFile(output.name, output.absolutePath, output.length(), Uri.fromFile(output).toString())
+                val saved = Uri.fromFile(output)
+                return DownloadedFile(output.name, output.absolutePath, output.length(), saved.toString(),
+                    localRevision(context, saved))
             } catch (e: Exception) {
                 output.delete()
                 throw e
@@ -69,13 +75,66 @@ internal fun publish(context: Context, source: File, task: Transfer, check: () -
             val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             check(resolver.update(uri, values, null, null) == 1)
         }
-        return DownloadedFile(name, if (destination == null) "${Environment.DIRECTORY_DOWNLOADS}/LanFileServer/$name" else name,
-            source.length(), uri.toString())
+        val savedName = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        }.getOrNull() ?: name
+        val parent = when {
+            destination == null -> "${Environment.DIRECTORY_DOWNLOADS}/LanFileServer/"
+            task.tree -> DocumentsContract.getTreeDocumentId(destination)
+                .removePrefix("raw:/storage/emulated/0/").removePrefix("primary:").trimEnd('/') + "/"
+            else -> ""
+        }
+        return DownloadedFile(savedName, parent + savedName, source.length(), uri.toString(),
+            localRevision(context, uri))
     } catch (e: Exception) {
         runCatching {
             if (task.tree) DocumentsContract.deleteDocument(resolver, uri)
             else if (destination == null) resolver.delete(uri, null, null)
         }
         throw e
+    }
+}
+
+/** 只记录本地普通文件的标识。云盘和不提供稳定文件描述符的提供方由系统管理。 */
+internal fun localRevision(context: Context, uri: Uri): String? = runCatching {
+    if (uri.scheme == "file") {
+        val file = File(checkNotNull(uri.path))
+        val folder = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "LanFileServer")
+        if (!file.isFile || file.canonicalFile.parentFile != folder.canonicalFile || file.canonicalFile != file.absoluteFile) return null
+    } else if (uri.scheme != "content" || uri.authority !in setOf(
+            "media", "com.android.externalstorage.documents", "com.android.providers.downloads.documents",
+        )
+    ) return null
+    context.contentResolver.openFileDescriptor(uri, "r")?.use {
+        val info = Os.fstat(it.fileDescriptor)
+        if (!OsConstants.S_ISREG(info.st_mode)) return null
+        val nanos = if (Build.VERSION.SDK_INT >= 27) ":${info.st_mtim.tv_nsec}:${info.st_ctim.tv_nsec}" else ""
+        "${info.st_dev}:${info.st_ino}:${info.st_size}:${info.st_mtime}:${info.st_ctime}$nanos"
+    }
+}.getOrNull()
+
+/** 不按文件名查找，不接受目录、上传任务或未知来源的 URI。 */
+internal fun deletePublishedCopy(context: Context, task: Transfer): Boolean {
+    val uri = task.output?.toUri() ?: return false
+    if (task.upload || task.stage != Stage.Done || task.localRevision.isNullOrBlank() ||
+        localRevision(context, uri) != task.localRevision
+    ) return false
+    val resolver = context.contentResolver
+    return when {
+        uri.scheme == "file" && task.destination == null && uri.path == task.localPath ->
+            File(checkNotNull(uri.path)).delete()
+        task.destination == null && uri.authority == "media" &&
+            uri.pathSegments.let { it.size == 3 && it[1] == "downloads" && it[2].toLongOrNull() != null } ->
+            resolver.delete(uri, null, null) == 1
+        task.tree && task.destination != null && DocumentsContract.isTreeUri(uri) &&
+            uri.authority == task.destination.toUri().authority &&
+            DocumentsContract.getTreeDocumentId(uri) == DocumentsContract.getTreeDocumentId(task.destination.toUri()) &&
+            DocumentsContract.getDocumentId(uri) != DocumentsContract.getTreeDocumentId(uri) ->
+            DocumentsContract.deleteDocument(resolver, uri)
+        !task.tree && task.destination == uri.toString() && DocumentsContract.isDocumentUri(context, uri) ->
+            DocumentsContract.deleteDocument(resolver, uri)
+        else -> false
     }
 }

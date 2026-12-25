@@ -21,6 +21,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -285,6 +286,16 @@ class DownloadQueue(private val context: Context) {
         }
         mutable.value = tasks.value.map { if (it.id == item.id) item else it }
         warning.value = null
+    }
+
+    internal suspend fun deleteLocalCopy(task: Transfer): Boolean = withContext(Dispatchers.IO) {
+        if (tasks.value.none { it == task } || !deletePublishedCopy(context, task)) return@withContext false
+        synchronized(this@DownloadQueue) {
+            if (tasks.value.any { it == task }) {
+                replace(task.copy(output = null, localPath = null, localRevision = null, message = "本地副本已删除"))
+            }
+        }
+        true
     }
 
     internal fun clearFinished(ids: Set<String>) {

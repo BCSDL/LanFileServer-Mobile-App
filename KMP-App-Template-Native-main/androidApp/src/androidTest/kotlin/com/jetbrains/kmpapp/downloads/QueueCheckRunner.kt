@@ -38,7 +38,11 @@ class QueueCheckRunner : Instrumentation() {
             check(targetContext.packageName == "com.jetbrains.kmpapp.queuecheck")
             lab?.let { mode ->
                 waitForIdleSync()
-                report.putString("stream", checkLab(targetContext, mode, scan))
+                report.putString("stream", when (mode) {
+                    "local-delete" -> checkLocalDeletion(targetContext)
+                    "local-ui" -> checkLocalDeletion(targetContext, prepareUi = true)
+                    else -> checkLab(targetContext, mode, scan)
+                })
                 finish(Activity.RESULT_OK, report)
                 return
             }

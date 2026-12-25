@@ -131,7 +131,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     queue.running(task.id)
                 }
                 val saved = current.copy(stage = Stage.Done, message = "已保存",
-                    output = result.contentUri, localPath = result.localPath)
+                    output = result.contentUri, localPath = result.localPath, localRevision = result.localRevision)
                 queue.complete(saved)
                 queue.reportOutcome(saved)
                 alerts.finished(task, "下载完成")

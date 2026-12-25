@@ -1280,6 +1280,27 @@ class DownloadPicker : androidx.lifecycle.ViewModel() {
 @Composable
 private fun DownloadPanel(queue: DownloadQueue, transfers: List<Transfer>, dismiss: () -> Unit) {
     val context = LocalContext.current
+    var removing by remember { mutableStateOf<Transfer?>(null) }
+    val deletionScope = rememberCoroutineScope()
+    removing?.let { task ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("删除本地副本？") },
+            text = { Text("${task.localPath}\n仅删除此设备上的文件，服务器原件不变。") },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    removing = null
+                    deletionScope.launch {
+                        val deleted = runCatching { queue.deleteLocalCopy(task) }.getOrDefault(false)
+                        val message = if (deleted) "本地副本已删除" else
+                            "文件已变更或无法确认，请在系统文件管理器中搜索「${task.localPath?.substringAfterLast('/')}」"
+                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                    }
+                }) { Text("删除本地副本", color = MaterialTheme.colorScheme.error) }
+            },
+        )
+    }
     var direction by rememberSaveable { mutableStateOf(QueueDirection.All) }
     var statusFilter by rememberSaveable { mutableStateOf(QueueStatus.All) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -1371,7 +1392,10 @@ private fun DownloadPanel(queue: DownloadQueue, transfers: List<Transfer>, dismi
                                     LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
                                 }
                             }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            if (!task.upload && task.stage == Stage.Done && task.localPath != null) {
+                                Text(task.localPath, style = MaterialTheme.typography.bodySmall)
+                            }
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                 when (task.stage) {
                                     Stage.Queued, Stage.Running -> TextButton(onClick = { queue.control(task.id, DownloadQueue.PAUSE) }) {
                                         Text("暂停")
@@ -1379,9 +1403,16 @@ private fun DownloadPanel(queue: DownloadQueue, transfers: List<Transfer>, dismi
                                     Stage.Paused, Stage.Failed -> TextButton(onClick = { queue.control(task.id, DownloadQueue.RESUME) }) {
                                         Text(if (task.zip) "重新下载" else if (task.stage == Stage.Failed) "重试" else "继续")
                                     }
-                                    Stage.Done -> if (!task.upload) TextButton(onClick = {
-                                        openDownloadedFile(context, task.localPath, task.output)
-                                    }) { Text("打开") }
+                                    Stage.Done -> if (!task.upload && task.output != null && task.localPath != null) {
+                                        TextButton(onClick = { openDownloadedFile(context, task.localPath, task.output) }) {
+                                            Text("打开")
+                                        }
+                                        TextButton(onClick = {
+                                            if (task.localRevision != null) removing = task else Toast.makeText(context,
+                                                "请在系统文件管理器中搜索「${task.localPath.substringAfterLast('/')}」并删除",
+                                                Toast.LENGTH_LONG).show()
+                                        }) { Text("删除本地副本", color = MaterialTheme.colorScheme.error) }
+                                    }
                                 }
                                 TextButton(onClick = { queue.control(task.id, DownloadQueue.REMOVE) }) {
                                     Text(if (task.stage == Stage.Done) "移除记录" else "取消")

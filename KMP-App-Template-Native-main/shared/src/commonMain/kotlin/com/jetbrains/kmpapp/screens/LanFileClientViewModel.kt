@@ -20,6 +20,7 @@ import com.jetbrains.kmpapp.data.ThemeMode
 import com.jetbrains.kmpapp.data.UploadFile
 import com.jetbrains.kmpapp.data.fileKey
 import com.jetbrains.kmpapp.data.withScannedPairing
+import com.jetbrains.kmpapp.data.withoutLocalCopy
 import com.rickclephas.kmp.nativecoroutines.NativeCoroutinesState
 import com.rickclephas.kmp.observableviewmodel.MutableStateFlow
 import com.rickclephas.kmp.observableviewmodel.ViewModel
@@ -427,6 +428,7 @@ class LanFileClientViewModel(
             it.copy(
                 lastDownloadedPath = downloaded.localPath,
                 lastDownloadedUri = downloaded.contentUri,
+                lastDownloadedRevision = downloaded.localRevision,
                 message = "已保存 ${downloaded.fileName}",
                 error = null,
             )
@@ -450,6 +452,7 @@ class LanFileClientViewModel(
                 selectedFileKeys = emptySet(),
                 lastDownloadedPath = last?.localPath,
                 lastDownloadedUri = last?.contentUri,
+                lastDownloadedRevision = last?.localRevision,
                 message = "已另存 ${selected.size} 个文件",
                 error = null,
             )
@@ -471,6 +474,7 @@ class LanFileClientViewModel(
                 downloadHistory = (listOf(downloaded.toHistoryItem("另存 ZIP：$fileName")) + it.downloadHistory).take(MaxDownloadHistory),
                 lastDownloadedPath = downloaded.localPath,
                 lastDownloadedUri = downloaded.contentUri,
+                lastDownloadedRevision = downloaded.localRevision,
                 message = "已另存 ZIP：${downloaded.fileName}",
                 error = null,
             )
@@ -509,6 +513,11 @@ class LanFileClientViewModel(
         }
     }
 
+    /** 本机文件已成功删除后才清除对应入口，保留传输结果和其他同名文件。 */
+    fun localCopyRemoved(path: String, revision: String) {
+        _state.update { it.withoutLocalCopy(path, revision) }
+    }
+
     fun clearDownloadHistory() {
         _state.update { it.copy(downloadHistory = emptyList()) }
     }
@@ -542,7 +551,8 @@ class LanFileClientViewModel(
     }
 
     fun clearMessage() {
-        _state.update { it.copy(message = "", error = null) }
+        _state.update { it.copy(message = "", error = null, lastDownloadedPath = null,
+            lastDownloadedUri = null, lastDownloadedRevision = null) }
     }
 
     private fun enqueueDownloadAction(block: () -> Unit) {
@@ -620,11 +630,13 @@ class LanFileClientViewModel(
             }
             val downloaded = repository.download(server, item, downloadDirectory)
             lastDownloaded = downloaded
+            if (task.items.size > 1) {
+                val entry = downloaded.toHistoryItem("已下载 ${downloaded.fileName}")
+                _state.update { it.copy(downloadHistory = (listOf(entry) + it.downloadHistory).take(MaxDownloadHistory)) }
+            }
             updateDownloadTask(task.id) {
                 it.copy(
                     completedItems = index + 1,
-                    localPath = downloaded.localPath,
-                    contentUri = downloaded.contentUri,
                 )
             }
         }
@@ -655,8 +667,9 @@ class LanFileClientViewModel(
                         status = DownloadTaskStatus.Succeeded,
                         completedItems = current.totalItems,
                         message = summary,
-                        localPath = downloaded.localPath,
+                        localPath = downloaded.localPath.takeUnless { task.kind == DownloadTaskKind.Files && task.items.size > 1 },
                         contentUri = downloaded.contentUri,
+                        localRevision = downloaded.localRevision,
                     )
                 } else {
                     current
@@ -664,9 +677,11 @@ class LanFileClientViewModel(
             }
             state.copy(
                 downloadQueue = finished,
-                downloadHistory = (listOf(downloaded.toHistoryItem(summary)) + state.downloadHistory).take(MaxDownloadHistory),
+                downloadHistory = if (task.kind == DownloadTaskKind.Files && task.items.size > 1) state.downloadHistory
+                    else (listOf(downloaded.toHistoryItem(summary)) + state.downloadHistory).take(MaxDownloadHistory),
                 lastDownloadedPath = downloaded.localPath,
                 lastDownloadedUri = downloaded.contentUri,
+                lastDownloadedRevision = downloaded.localRevision,
                 message = summary,
                 error = null,
             )
@@ -1185,6 +1200,7 @@ class LanFileClientViewModel(
             localPath = localPath,
             contentUri = contentUri,
             size = size,
+            localRevision = localRevision,
         )
     }
 

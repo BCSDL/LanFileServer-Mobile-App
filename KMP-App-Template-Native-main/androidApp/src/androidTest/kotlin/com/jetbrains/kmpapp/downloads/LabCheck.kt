@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Base64
+import com.jetbrains.kmpapp.data.FileItem
 import com.jetbrains.kmpapp.data.FileSortKey
 import com.jetbrains.kmpapp.data.LanApiException
 import com.jetbrains.kmpapp.data.LanClientRepository
@@ -109,6 +110,52 @@ internal fun checkLab(context: Context, mode: String, scan: String?) = runBlocki
         }
         "PASS: $mode, items=${files.size}, verified ${sample.size} bytes, copy removed"
     } finally {
+        file.delete()
+    }
+}
+
+/** 只删除本次新生成的测试 URI；不使用已有授权目录或业务数据。 */
+internal fun checkLocalDeletion(context: Context, prepareUi: Boolean = false): String {
+    check(context.packageName == "com.jetbrains.kmpapp.queuecheck")
+    val file = File.createTempFile("lab-", ".txt", context.cacheDir)
+    val resolver = context.contentResolver
+    val id = UUID.randomUUID().toString()
+    val task = Transfer(id, "test", listOf(FileItem(name = "qa-$id.txt")), stage = Stage.Done)
+    val cleanup = mutableListOf<Uri>()
+    try {
+        file.writeText("synthetic QA")
+        fun saved(): Transfer {
+            val result = publish(context, file, task) {}
+            val uri = Uri.parse(checkNotNull(result.contentUri))
+            cleanup.add(uri)
+            return task.copy(localPath = result.localPath, output = uri.toString(),
+                localRevision = checkNotNull(result.localRevision), bytes = result.size)
+        }
+        val first = saved()
+        if (prepareUi) {
+            val journal = QueueJournal(File(context.noBackupFilesDir, "transfers"))
+            check(journal.read().isEmpty())
+            journal.save(emptyList(), listOf(first.copy(message = "已保存", total = file.length())))
+            cleanup.clear()
+            return "READY: qa-$id.txt"
+        }
+        val second = saved()
+        check(first.output != second.output)
+        check(!deletePublishedCopy(context, first.copy(stage = Stage.Running)))
+        check(!deletePublishedCopy(context, first.copy(upload = true)))
+        check(!deletePublishedCopy(context, first.copy(localRevision = null)))
+        val firstUri = cleanup.first()
+        check(checkNotNull(resolver.openInputStream(firstUri)).use { it.readBytes() }.contentEquals(file.readBytes()))
+        check(deletePublishedCopy(context, first))
+        cleanup.remove(firstUri)
+        check(runCatching { resolver.openInputStream(firstUri)?.use { it.read() } }.getOrNull() == null)
+        val secondUri = cleanup.single()
+        checkNotNull(resolver.openOutputStream(secondUri, "wt")).use { it.write("different contents".toByteArray()) }
+        check(!deletePublishedCopy(context, second))
+        check(checkNotNull(resolver.openInputStream(secondUri)).use { it.readBytes().decodeToString() } == "different contents")
+        return "PASS: removal, same-name isolation, stale/modified, upload and active guards"
+    } finally {
+        cleanup.forEach { resolver.delete(it, null, null) }
         file.delete()
     }
 }

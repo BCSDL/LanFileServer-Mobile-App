@@ -217,6 +217,7 @@ data class DownloadedFile(
     val localPath: String,
     val size: Long,
     val contentUri: String? = null,
+    val localRevision: String? = null,
 )
 
 @Serializable
@@ -279,6 +280,7 @@ data class DownloadTask(
     val message: String = "",
     val localPath: String? = null,
     val contentUri: String? = null,
+    val localRevision: String? = null,
 ) {
     val progress: Float
         get() = if (totalItems <= 0) 0f else completedItems.toFloat() / totalItems.toFloat()
@@ -294,7 +296,25 @@ data class DownloadHistoryItem(
     val localPath: String? = null,
     val contentUri: String? = null,
     val size: Long = 0,
+    val localRevision: String? = null,
 )
+
+fun LanClientUiState.withoutLocalCopy(path: String, revision: String): LanClientUiState {
+    require(path.isNotBlank() && revision.isNotBlank())
+    val latest = lastDownloadedPath == path && lastDownloadedRevision == revision
+    return copy(
+        downloadQueue = downloadQueue.map {
+            if (it.localPath == path && it.localRevision == revision) {
+                it.copy(localPath = null, contentUri = null, localRevision = null, message = "本地副本已删除")
+            } else it
+        },
+        downloadHistory = downloadHistory.filterNot { it.localPath == path && it.localRevision == revision },
+        lastDownloadedPath = if (latest) null else lastDownloadedPath,
+        lastDownloadedUri = if (latest) null else lastDownloadedUri,
+        lastDownloadedRevision = if (latest) null else lastDownloadedRevision,
+        message = "本地副本已删除",
+    )
+}
 
 @Serializable
 data class ServerEvent(
@@ -342,6 +362,7 @@ data class LanClientUiState(
     val downloadHistory: List<DownloadHistoryItem> = emptyList(),
     val lastDownloadedPath: String? = null,
     val lastDownloadedUri: String? = null,
+    val lastDownloadedRevision: String? = null,
 ) {
     val selectedServer: PairedServer?
         get() = servers.firstOrNull { it.serverId == selectedServerId }

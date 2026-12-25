@@ -16,6 +16,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSDate
+import platform.Foundation.NSFileType
+import platform.Foundation.NSFileTypeRegular
+import platform.Foundation.NSFileSize
+import platform.Foundation.NSFileSystemNumber
+import platform.Foundation.NSFileSystemFileNumber
+import platform.Foundation.NSFileModificationDate
+import platform.Foundation.timeIntervalSince1970
+import platform.posix.unlink
 import platform.Foundation.NSLock
 import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
@@ -88,7 +97,8 @@ actual class FileDownloadStore actual constructor() {
             ensureActive()
             val target = uniquePath(destination, fileName.toSafeFileName())
             check(manager.moveItemAtPath(stage, target, error = null)) { "无法保存下载文件，请检查可用空间" }
-            DownloadedFile(fileName = target.substringAfterLast('/'), localPath = target, size = size)
+            DownloadedFile(fileName = target.substringAfterLast('/'), localPath = target, size = size,
+                localRevision = IosLocalCopy.revision(target))
         } finally {
             manager.removeItemAtPath(stage, error = null)
         }
@@ -125,6 +135,23 @@ actual class FileDownloadStore actual constructor() {
         }
         return candidate
     }
+}
+
+/** 只处理已登记的普通文件。文件移动、被替换、改动或目录授权失效时不删除。 */
+@OptIn(ExperimentalForeignApi::class)
+object IosLocalCopy {
+    internal fun revision(path: String): String? {
+        val attrs = NSFileManager.defaultManager.attributesOfItemAtPath(path, error = null) ?: return null
+        if (attrs[NSFileType] != NSFileTypeRegular) return null
+        val device = attrs[NSFileSystemNumber] ?: return null
+        val number = attrs[NSFileSystemFileNumber] ?: return null
+        val size = attrs[NSFileSize] ?: return null
+        val modified = attrs[NSFileModificationDate] as? NSDate ?: return null
+        return "$device:$number:$size:${modified.timeIntervalSince1970}"
+    }
+
+    fun remove(path: String, revision: String): Boolean =
+        path.startsWith('/') && revision.isNotBlank() && this.revision(path) == revision && unlink(path) == 0
 }
 
 actual fun defaultClientName(): String {

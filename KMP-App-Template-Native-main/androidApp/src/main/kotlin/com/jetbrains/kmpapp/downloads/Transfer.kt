@@ -39,6 +39,7 @@ data class Transfer(
     val message: String = "",
     val output: String? = null,
     val localPath: String? = null,
+    val localRevision: String? = null,
     val upload: Boolean = false,
     val sourceUri: String? = null,
     val sourceHash: String? = null,
