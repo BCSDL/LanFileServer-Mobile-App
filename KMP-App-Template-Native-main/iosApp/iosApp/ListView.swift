@@ -1385,6 +1385,50 @@ private func shortFingerprint(_ fingerprint: String) -> String {
     return "\(String(formatted.prefix(23)))...\(String(formatted.suffix(23)))"
 }
 
+private struct CaptionTiming: View {
+    @Binding var milliseconds: Int
+    @State private var editing = false
+    @State private var draft = 0
+    let limit: Int
+
+    private func label(_ value: Int) -> String {
+        if value == 0 { return "同步" }
+        return (value < 0 ? "提前 " : "延后 ") + String(format: "%.1f 秒", abs(Double(value)) / 1000)
+    }
+
+    var body: some View {
+        Button {
+            draft = milliseconds
+            editing = true
+        } label: {
+            Label(label(milliseconds), systemImage: "clock.arrow.2.circlepath")
+                .font(.subheadline).monospacedDigit().fixedSize()
+        }.accessibilityLabel("字幕时间，" + label(milliseconds))
+        .sheet(isPresented: $editing) {
+            NavigationStack {
+                VStack(spacing: 16) {
+                    Text(label(draft)).font(.title2).monospacedDigit()
+                    Slider(value: Binding(get: { Double(draft) }, set: { draft = Int($0.rounded()) }),
+                           in: -Double(limit)...Double(limit), step: 100)
+                    HStack {
+                        Button("提前 0.1 秒") { draft -= 100 }.disabled(draft <= -limit)
+                        Spacer()
+                        Button("归零") { draft = 0 }
+                        Spacer()
+                        Button("延后 0.1 秒") { draft += 100 }.disabled(draft >= limit)
+                    }.font(.subheadline)
+                }.padding().navigationTitle("字幕时间").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { editing = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("应用") { milliseconds = draft; editing = false }
+                    }
+                }
+            }.presentationDetents([.height(260), .large])
+        }
+    }
+}
+
 /// 播放器由预览页持有，列表同步和 SwiftUI 重绘不会重新创建播放会话。
 private struct MediaPreview: View {
     let preview: PreviewContent
@@ -1394,6 +1438,7 @@ private struct MediaPreview: View {
     @State private var tracks: MediaTracks?
     @State private var audio = ""
     @State private var subtitle = ""
+    @State private var subtitleOffset = 0
     @State private var position: Double = 0
     @State private var shouldPlay = true
     @State private var restoring = false
@@ -1421,7 +1466,13 @@ private struct MediaPreview: View {
                         trackMenu("音轨", "speaker.wave.2", "默认音轨", tracks.audio, $audio)
                     }
                     if !tracks.subtitles.isEmpty {
-                        trackMenu("字幕", "captions.bubble", "关闭字幕", tracks.subtitles, $subtitle)
+                        trackMenu("字幕", "captions.bubble", "关闭字幕", tracks.subtitles,
+                                  Binding(get: { subtitle }, set: { value in
+                                      if subtitle != value { subtitleOffset = 0; subtitle = value }
+                                  }))
+                        if !subtitle.isEmpty, let limit = tracks.subtitleOffsetLimitMs, limit >= 100 {
+                            CaptionTiming(milliseconds: $subtitleOffset, limit: min(30000, limit) / 100 * 100)
+                        }
                     }
                 }.padding(.horizontal)
             }
@@ -1464,7 +1515,7 @@ private struct MediaPreview: View {
             defer { probe.stop() }
             if let result = try? await probe.tracks(), !Task.isCancelled { tracks = result }
         }
-        .onChange(of: "\(strategy):\(height):\(audio):\(subtitle)") { _ in start() }
+        .onChange(of: "\(strategy):\(height):\(audio):\(subtitle):\(subtitleOffset)") { _ in start() }
         .onChange(of: speed) { value in
             player?.defaultRate = value
             if player?.timeControlStatus == .playing { player?.rate = value }
@@ -1522,7 +1573,8 @@ private struct MediaPreview: View {
                 let bridge = try CompatibleMedia(url: endpoint, token: preview.bearerToken, fingerprint: preview.certificateFingerprint)
                 relay = bridge
                 let localURL = try await bridge.open(height: height, force: force, audio: Int(audio),
-                                                     subtitle: subtitle, revision: tracks?.revision ?? "")
+                                                     subtitle: subtitle, revision: tracks?.revision ?? "",
+                                                     subtitleOffsetMs: subtitleOffset)
                 guard !Task.isCancelled, relay === bridge else { bridge.stop(); return }
                 mode = bridge.mode == "remux" ? "无损转封装" : (bridge.mode == "audio" ? "音轨转换" : "视频转码")
                 play(AVPlayerItem(url: localURL))

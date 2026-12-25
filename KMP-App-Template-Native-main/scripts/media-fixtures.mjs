@@ -59,17 +59,19 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
         if (url.pathname === '/api/media/tracks' && req.method === 'GET') {
             if (url.searchParams.get('path') !== '/样片 #1+2.mkv') return done(400);
             return res.end(JSON.stringify({revision: mediaId, audio: [{id:'0', label:'English'}, {id:'1', label:'中文'}],
-                subtitles: [{id:'s0', label:'中文'}]}));
+                subtitleOffsetLimitMs: 30000, subtitles: [{id:'s0', label:'中文'}, {id:'s1', label:'图形 · PGS'}]}));
         }
         if (url.pathname === '/api/media/start' && req.method === 'POST') {
             if (url.searchParams.get('rootId') !== 'test' || !url.searchParams.get('path')?.startsWith('/样片 #1+2.')) return done(400);
             const audio = url.searchParams.get('path').endsWith('.aiff');
             res.setHeader('Content-Type', 'application/json');
             const selected = url.searchParams.has('subtitle') || url.searchParams.has('audio');
+            const offset = Number(url.searchParams.get('subtitleOffsetMs'));
+            const subtitle = url.searchParams.get('subtitle') ?? '';
             if (selected && (url.searchParams.get('revision') !== mediaId || url.searchParams.get('audio') !== '1'
-                || url.searchParams.get('subtitle') !== 's0')) return done(400);
+                || !((subtitle === 's0' && offset === 0) || (subtitle === 's1' && offset === -1200)))) return done(400);
             return res.end(JSON.stringify({id: audio ? audioId : mediaId, mode: audio ? 'audio' : selected ? 'video' : 'remux',
-                audio: selected ? 1 : 0, subtitle: selected ? 's0' : ''}));
+                audio: selected ? 1 : 0, subtitle, subtitleOffsetMs: offset}));
         }
         const [, , , id, part] = url.pathname.split('/');
         console.log('HLS', req.method, part);

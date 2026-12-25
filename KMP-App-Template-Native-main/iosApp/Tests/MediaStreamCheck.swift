@@ -28,8 +28,9 @@ struct MediaStreamCheck {
             if ext == "mkv" {
                 let tracks = try await relay.tracks()
                 precondition(tracks.audio.map(\.id) == ["0", "1"] && tracks.subtitles.first?.id == "s0")
+                precondition(tracks.subtitleOffsetLimitMs == 30000 && tracks.subtitles.last?.id == "s1")
                 local = try await relay.open(height: 0, force: false, audio: 1,
-                                             subtitle: "s0", revision: tracks.revision)
+                                             subtitle: "s1", revision: tracks.revision, subtitleOffsetMs: -1200)
             } else {
                 local = try await relay.open(height: 0, force: false)
             }

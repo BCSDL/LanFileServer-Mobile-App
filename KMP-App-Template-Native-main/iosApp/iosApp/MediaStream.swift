@@ -14,6 +14,7 @@ struct MediaTracks: Decodable {
     let revision: String
     let audio: [Track]
     let subtitles: [Track]
+    let subtitleOffsetLimitMs: Int?
 }
 
 /// AVPlayer 原生 HLS 不经过文件的 resourceLoader。仅向本机随机路径提供本会话的清单和数字分段。
@@ -62,12 +63,19 @@ final class CompatibleMedia: @unchecked Sendable {
         return try JSONDecoder().decode(MediaTracks.self, from: data)
     }
 
-    func open(height: Int, force: Bool, audio: Int? = nil, subtitle: String = "", revision: String = "") async throws -> URL {
+    func open(height: Int, force: Bool, audio: Int? = nil, subtitle: String = "", revision: String = "",
+              subtitleOffsetMs: Int = 0) async throws -> URL {
         var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
         parts.path = String(parts.path.dropLast("stream".count)) + "media/start"
         // 保留原文件路径中的 %2B，不能让表单解码把加号当作空格。
         var options = "&height=\(height)&force=\(force)"
         if let audio { options += "&audio=\(audio)" }
+        if subtitleOffsetMs != 0 {
+            guard !subtitle.isEmpty, (-30000...30000).contains(subtitleOffsetMs) else {
+                throw MediaFailure("字幕偏移超出范围")
+            }
+            options += "&subtitleOffsetMs=\(subtitleOffsetMs)"
+        }
         if !subtitle.isEmpty || audio != nil {
             guard revision.count == 32, revision.allSatisfy({ $0.isHexDigit }),
                   subtitle.isEmpty || subtitle.range(of: #"^[sf][0-9a-f]{1,32}$"#, options: .regularExpression) != nil else {
@@ -89,9 +97,16 @@ final class CompatibleMedia: @unchecked Sendable {
             default: throw MediaFailure("服务器无法转换此媒体（\(code)）")
             }
         }
-        struct Info: Decodable { let id: String; let mode: String; let audio: Int?; let subtitle: String? }
+        struct Info: Decodable {
+            let id: String
+            let mode: String
+            let audio: Int?
+            let subtitle: String?
+            let subtitleOffsetMs: Int?
+        }
         let result = try JSONDecoder().decode(Info.self, from: data)
-        guard (audio == nil || result.audio == audio), subtitle.isEmpty || result.subtitle == subtitle else {
+        guard (audio == nil || result.audio == audio), subtitle.isEmpty || result.subtitle == subtitle,
+              (result.subtitleOffsetMs ?? 0) == subtitleOffsetMs else {
             throw MediaFailure("服务端没有确认所选轨道")
         }
         guard result.id.count == 32, result.id.allSatisfy({ $0.isHexDigit }) else { throw MediaFailure("会话无效") }
