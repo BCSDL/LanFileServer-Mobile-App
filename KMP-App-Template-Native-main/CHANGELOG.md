@@ -2,6 +2,17 @@
 
 本文记录 LanFileServer Mobile 的用户可见变化、接口兼容要求和发布验证结果。
 
+## [3.1.4] - 2026-12-26
+
+[移动端安装包与开发包](https://github.com/BCSDL/LanFileServer-Mobile-App/releases/tag/v3.1.4) · [配套服务端 3.1.2](https://github.com/BCSDL/LanFileServer/releases/tag/v3.1.2)
+
+Android 版本码 26，iPhone / iPad Build 39。服务端 3.1.2 无需升级，已有配对可继续使用。
+
+- iPhone / iPad：修复部分视频倍速播放时画面和进度继续、声音却突然消失的问题。对只有一条双声道 AAC 音轨的 MP4、MOV 和 M4V，在起播前配置系统音频混合路径，原样传递音频帧。其他音轨沿用原有路径，无需转码。
+- 不按音量触发恢复，不跳过片源自带的静音和黑场。保留原生播放控件、倍速和画中画。连续快速拖动时，读取新位置的数据仍可能短暂缓冲。
+- 验证：iPad 真机对同一合成样片连续两次 2 倍速播放至结束，均只有预设的第 12 至 16 秒无声。自动化回归新增 76 秒有声样片，检查静音前后及黑场中的音频帧和测试音；长片 2 倍速回归 72 次采样均有画面。
+- Android：同步版本和更新提示，播放逻辑未改。鸿蒙预览版仍独立维护。
+
 ## [3.1.3] - 2026-12-25
 
 [移动端安装包与开发包](https://github.com/BCSDL/LanFileServer-Mobile-App/releases/tag/v3.1.3) · [配套服务端 3.1.2](https://github.com/BCSDL/LanFileServer/releases/tag/v3.1.2)
