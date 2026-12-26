@@ -304,7 +304,7 @@ samples.set('cover', { path: art, mime: 'audio/mpeg', size: statSync(art).size }
 const interrupted = new Set();
 let gate, overlapped = false;
 let splitRequests = 0, splitBytes = 0, longRequests = 0, longBytes = 0;
-const longSpans = [];
+const longSpans = [], splitSpans = [];
 function uniqueBytes(spans) {
     let end = 0, unique = 0;
     for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
@@ -318,7 +318,7 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
     const url = new URL(req.url, 'https://localhost');
     const done = status => { res.writeHead(status); res.end(); };
     if (url.pathname === '/apart-stats') return res.end(JSON.stringify([longRequests, longBytes, uniqueBytes(longSpans)]));
-    if (url.pathname === '/split-stats') return res.end(JSON.stringify([splitRequests,splitBytes]));
+    if (url.pathname === '/split-stats') return res.end(JSON.stringify([splitRequests, splitBytes, uniqueBytes(splitSpans)]));
     if (url.pathname === '/pipeline-result') return done(overlapped ? 204 : 409);
     if (url.pathname === '/api/ping') return done(200);
     if (url.pathname !== '/api/stream' || url.searchParams.get('rootId') !== 'test') return done(404);
@@ -401,7 +401,13 @@ const server = createServer({ key: readFileSync(pem), cert }, (req, res) => {
         const stats = androidStats.get(ext) ?? { requests: 0, bytes: 0 };
         stats.requests++;
         androidStats.set(ext, stats);
-        stream.on('data', chunk => { splitBytes += chunk.length; stats.bytes += chunk.length; });
+        const span = [first, first];
+        splitSpans.push(span);
+        stream.on('data', chunk => {
+            splitBytes += chunk.length;
+            stats.bytes += chunk.length;
+            span[1] += chunk.length;
+        });
     }
     res.on('close', () => stream.destroy());
     stream.pipe(res);

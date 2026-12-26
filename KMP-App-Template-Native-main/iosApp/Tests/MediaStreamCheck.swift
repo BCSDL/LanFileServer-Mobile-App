@@ -391,15 +391,25 @@ struct MediaStreamCheck {
         guard splitError == nil, tracksPlayer.currentTime().seconds > 0 else {
             throw MediaFailure(splitError ?? "Split tracks did not start")
         }
-        tracksPlayer.rate = 2
+        // 比较同一段媒体。CI 主机调度延迟曾让固定 4 秒的等待多播放近半秒。
         let startSplit = tracksPlayer.currentTime().seconds
-        try await Task.sleep(nanoseconds: 4_000_000_000)
+        let splitStart = ProcessInfo.processInfo.systemUptime
+        tracksPlayer.rate = 2
+        while splitError == nil, tracksPlayer.currentTime().seconds - startSplit < 8,
+              ProcessInfo.processInfo.systemUptime - splitStart < 4 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - splitStart
         let delta = tracksPlayer.currentTime().seconds - startSplit
         split.stop()
         let (payload, _) = try await check.data(from: URL(string: "https://127.0.0.1:19847/split-stats")!)
         let stats = try JSONDecoder().decode([Int].self, from: payload)
-        log("SPLIT TRACKS 2X: \(stats[0]) requests, \(stats[1]) bytes, advanced \(delta)s in 4s")
-        guard stats[0] <= 32, stats[1] <= 160 * 1024 * 1024 else {
+        guard stats.count == 3, stats[2] > 0, stats[2] <= stats[1] else {
+            throw MediaFailure("Invalid split range statistics")
+        }
+        let repeated = stats[1] - stats[2]
+        log("SPLIT TRACKS 2X: \(stats[0]) requests, \(stats[1]) bytes, repeated \(repeated), advanced \(delta)s in \(elapsed)s")
+        guard stats[0] <= 32, stats[1] <= 160 * 1024 * 1024, repeated < stats[1] / 4 else {
             throw MediaFailure("Split tracks triggered repeated range downloads")
         }
         guard delta > 6.8, splitError == nil else { throw MediaFailure(splitError ?? "Split playback stalled") }
