@@ -1,7 +1,59 @@
 import AVFoundation
+import AudioToolbox
 import Foundation
 import ImageIO
 import CoreVideo
+
+/// 仅用于 Mac 回归。检查合成音轨每一秒是否有音频帧、是否有测试音，不以播放时钟代替声音。
+private enum ToneCheckState {
+    static let lock = NSLock()
+    static var running = false
+    static var received = [Bool](repeating: false, count: 76)
+    static var audible = received
+    static var errors = 0
+}
+
+enum ToneCheck {
+    private typealias State = ToneCheckState
+
+    static func start() {
+        State.lock.lock()
+        State.running = true
+        State.lock.unlock()
+    }
+
+    static func record(_ buffers: UnsafeMutablePointer<AudioBufferList>, frames: CMItemCount,
+                       range: CMTimeRange, status: OSStatus) {
+        guard State.lock.try() else { return }
+        defer { State.lock.unlock() }
+        guard State.running else { return }
+        guard status == noErr else { State.errors += 1; return }
+        let time = range.start.seconds
+        guard frames > 0, time >= 0, time < 76 else { return }
+        let second = Int(time)
+        State.received[second] = true
+        for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
+            guard let base = buffer.mData else { continue }
+            let samples = base.assumingMemoryBound(to: Float.self)
+            let n = min(Int(buffer.mDataByteSize) / 4, Int(frames) * Int(buffer.mNumberChannels))
+            for index in 0..<n where abs(samples[index]) > 0.001 {
+                State.audible[second] = true
+                return
+            }
+        }
+    }
+
+    static func finish() throws {
+        State.lock.lock()
+        defer { State.lock.unlock() }
+        State.running = false
+        // AAC 和变速处理有边界延迟，静音进出各留一秒容差。
+        let missing = (1..<76).filter { !State.received[$0] || (!(11...16).contains($0) && !State.audible[$0]) }
+        guard missing.isEmpty, !State.audible[13], !State.audible[14], State.errors == 0 else {
+            throw MediaFailure("2x tone: missing \(missing), source errors \(State.errors), silence \(State.audible[13...14])")
+        }
+    }
+}
 
 /// 直接编译 App 的读取器，在 Mac 的 AVFoundation 上解码测试片，不使用客户文件。
 @main
@@ -99,6 +151,36 @@ struct MediaStreamCheck {
         }
         precondition((try? InterleavedMP4(header: h, moov: Data(moov.dropLast()))) == nil)
         log("INTERLEAVED INDEX AND SOURCE BYTES PASS")
+    }
+
+    @MainActor
+    static func checkTone(_ url: String, pin: String) async throws {
+        precondition(PlaybackAudio.supports(format: kAudioFormatMPEG4AAC, channels: 2))
+        precondition(!PlaybackAudio.supports(format: kAudioFormatMPEG4AAC, channels: 6))
+        precondition(!PlaybackAudio.supports(format: kAudioFormatLinearPCM, channels: 2))
+        let session = VideoPlayback()
+        defer { session.stop() }
+        var issue: String?
+        session.onFailure = { issue = $0 }
+        ToneCheck.start()
+        session.start(url: url + "tone", fileName: "sample.mp4", token: "sample-only", fingerprint: pin)
+        var started = false
+        for _ in 0..<1150 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            if let issue { throw MediaFailure(issue) }
+            let time = session.player.currentTime().seconds
+            if !started && time > 0.1 {
+                precondition(session.player.currentItem?.audioMix != nil)
+                started = true
+                session.player.rate = 2
+            }
+            if started && time >= 75.95 {
+                try ToneCheck.finish()
+                log("AAC 2X TONE / SILENCE / BLACK / 76S PASS")
+                return
+            }
+        }
+        throw MediaFailure("2x tone video did not finish")
     }
 
     @MainActor
@@ -216,6 +298,7 @@ struct MediaStreamCheck {
             let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
             precondition(player.automaticallyWaitsToMinimizeStalling)
             precondition(player.currentItem?.preferredForwardBufferDuration == 12)
+            precondition(player.currentItem?.audioMix == nil)
             if ext == "mp4" {
                 for second in [4, 1, 3] {
                     await player.seek(to: CMTime(seconds: Double(second), preferredTimescale: 600),
@@ -234,6 +317,7 @@ struct MediaStreamCheck {
             log("VIDEO START / SPEED / CLOSE PASS \(ext), clock advancing within \(ms) ms")
         }
         try await checkBlack(url, pin: pin)
+        try await checkTone(url, pin: pin)
         // Force a watchdog failure while the server is holding an unanswered request.
         let stalled = VideoPlayback(watchInterval: 3_000_000_000)
         var timeoutMessage: String?

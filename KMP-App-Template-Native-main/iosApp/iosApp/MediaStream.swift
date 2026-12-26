@@ -1,8 +1,10 @@
 import AVFoundation
+import AudioToolbox
 import CryptoKit
 import CoreGraphics
 import Foundation
 import ImageIO
+import MediaToolbox
 import Security
 import UniformTypeIdentifiers
 
@@ -43,6 +45,49 @@ struct PlaybackProgress {
     }
 }
 
+/// 单轨 AAC 在 iPad 倍速播放时可能出现画面正常、声音不再输出的情况。
+/// 起播前固定走 AVFoundation 的音频混合路径；不在切速时更换音轨或重建播放器。
+enum PlaybackAudio {
+    static func supports(format: AudioFormatID, channels: UInt32) -> Bool {
+        format == kAudioFormatMPEG4AAC && channels == 2
+    }
+
+    static func mix(for asset: AVURLAsset) async -> AVAudioMix? {
+        guard ["mp4", "mov", "m4v"].contains(asset.url.pathExtension.lowercased()),
+              let tracks = try? await asset.loadTracks(withMediaType: .audio), tracks.count == 1,
+              let track = tracks.first, !Task.isCancelled,
+              let formats = try? await track.load(.formatDescriptions), !formats.isEmpty,
+              formats.allSatisfy({ description in
+                  guard let info = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
+                  else { return false }
+                  return supports(format: info.mFormatID, channels: info.mChannelsPerFrame)
+              }), !Task.isCancelled else { return nil }
+
+        // 实时线程原样传递音频帧和结束标志。零振幅是正常媒体内容，不能用来触发跳转。
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0, clientInfo: nil,
+            init: nil, finalize: nil, prepare: nil, unprepare: nil,
+            process: { tap, frames, _, buffers, count, flags in
+                var range = CMTimeRange.invalid
+                count.pointee = 0
+                let status = MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flags, &range, count)
+                if status != noErr { count.pointee = 0 }
+                #if MEDIA_PLAYBACK_CHECK
+                ToneCheck.record(buffers, frames: count.pointee, range: range, status: status)
+                #endif
+            })
+        var tap: MTAudioProcessingTap?
+        guard MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
+                                        kMTAudioProcessingTapCreationFlag_PostEffects, &tap) == noErr,
+              let tap else { return nil }
+        let input = AVMutableAudioMixInputParameters(track: track)
+        input.audioTapProcessor = tap
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [input]
+        return mix
+    }
+}
+
 /// 首帧继续立即播放。在起播后限制正片预读跨度，避免 AVFoundation 远端探读挤掉另一轨。
 @MainActor
 final class VideoPlayback {
@@ -61,6 +106,7 @@ final class VideoPlayback {
     private var control: NSKeyValueObservation?
     private var failed: NSObjectProtocol?
     private var jumped: NSObjectProtocol?
+    private var loadingAudio: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var clockMonitor: Task<Void, Never>?
     private var resumePosition: CMTime = .zero
@@ -98,7 +144,14 @@ final class VideoPlayback {
                     self.fail(error)
                 }
             }
-            player.replaceCurrentItem(with: item)
+            loadingAudio = Task { @MainActor [weak self] in
+                let mix = await PlaybackAudio.mix(for: source.asset)
+                guard !Task.isCancelled, let self, self.stream === source else { return }
+                if let mix { item.audioMix = mix }
+                self.loadingAudio = nil
+                self.player.replaceCurrentItem(with: item)
+                self.itemChanged(item)
+            }
             jumped = NotificationCenter.default.addObserver(forName: .AVPlayerItemTimeJumped,
                                                             object: item, queue: .main) { [weak source] _ in
                 source?.resetReadHeads()
@@ -182,7 +235,8 @@ final class VideoPlayback {
             // 只在读取停滞时提前报超时；即使数据在流动，最长也不无限等待。
             for interval in 1...3 {
                 do { try await Task.sleep(nanoseconds: delay) } catch { return }
-                guard !Task.isCancelled, let self, let item, self.player.currentItem === item,
+                guard !Task.isCancelled, let self, let item,
+                      self.player.currentItem === item || (self.preparing && self.loadingAudio != nil),
                       self.preparing || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
                 let progress = self.stream?.deliveredBytes
                 if progress == previous || interval == 3 {
@@ -205,6 +259,8 @@ final class VideoPlayback {
     }
 
     func stop() {
+        loadingAudio?.cancel()
+        loadingAudio = nil
         clockMonitor?.cancel()
         clockMonitor = nil
         timeout?.cancel()

@@ -31,6 +31,13 @@ if (process.argv.includes('--high-rate')) {
     sample('mp4', 'video/mp4', video, [...h264, '-movflags', '+faststart']);
 }
 if (process.argv.includes('--apple')) {
+    const tone = join(dir, 'tone.mp4');
+    execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', video,
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100',
+        '-vf', "drawbox=color=black:t=fill:enable='between(t,28,41)'",
+        '-af', "volume=0:enable='between(t,12,16)'", '-t', '76', ...h264.slice(1),
+        '-c:a', 'aac', '-ac', '2', '-b:a', '192k', tone]);
+    samples.set('tone', { path: tone, mime: 'video/mp4', size: statSync(tone).size });
     sample('pipeline', 'video/mp4', 'testsrc2=size=640x360:rate=30', [...h264, '-b:v', '64M',
         '-minrate', '64M', '-maxrate', '64M', '-bufsize', '64M', '-x264-params', 'nal-hrd=cbr',
         '-movflags', '+faststart', '-f', 'mp4']);

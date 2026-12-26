@@ -23,7 +23,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           set -euo pipefail
-          xcrun swiftc -swift-version 5 -parse-as-library iosApp/iosApp/MediaStream.swift \
+          xcrun swiftc -swift-version 5 -D MEDIA_PLAYBACK_CHECK -parse-as-library iosApp/iosApp/MediaStream.swift \
             iosApp/iosApp/InterleavedMP4.swift \
             iosApp/Tests/MediaStreamCheck.swift -o "$RUNNER_TEMP/media-check"
           command -v ffmpeg || brew install ffmpeg
