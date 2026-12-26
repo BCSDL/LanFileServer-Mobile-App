@@ -412,15 +412,16 @@ struct MediaStreamCheck {
         let frames = AVPlayerItemVideoOutput(pixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ])
-        // 音轨探测异步完成后才装入播放器；采样器要绑定实际播放的 item。
+        guard let longItem = dual.currentItem else { throw MediaFailure("No item for frame sampling") }
+        longItem.add(frames)
         for _ in 0..<240 {
             if longError != nil || dual.currentTime().seconds > 0.05 { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        guard longError == nil, let longItem = dual.currentItem, dual.currentTime().seconds > 0 else {
+        guard longError == nil, dual.currentTime().seconds > 0 else {
             throw MediaFailure(longError ?? "Separated AAC did not start")
         }
-        longItem.add(frames)
+        precondition(longItem.audioMix == nil)
         dual.rate = 2
         let beganLong = dual.currentTime().seconds
         var prior = beganLong

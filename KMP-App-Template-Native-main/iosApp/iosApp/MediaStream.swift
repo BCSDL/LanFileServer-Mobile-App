@@ -144,14 +144,7 @@ final class VideoPlayback {
                     self.fail(error)
                 }
             }
-            loadingAudio = Task { @MainActor [weak self] in
-                let mix = await PlaybackAudio.mix(for: source.asset)
-                guard !Task.isCancelled, let self, self.stream === source else { return }
-                if let mix { item.audioMix = mix }
-                self.loadingAudio = nil
-                self.player.replaceCurrentItem(with: item)
-                self.itemChanged(item)
-            }
+            player.replaceCurrentItem(with: item)
             jumped = NotificationCenter.default.addObserver(forName: .AVPlayerItemTimeJumped,
                                                             object: item, queue: .main) { [weak source] _ in
                 source?.resetReadHeads()
@@ -163,8 +156,19 @@ final class VideoPlayback {
     private func itemChanged(_ item: AVPlayerItem) {
         guard player.currentItem === item else { return }
         if item.status == .failed { fail(item.error); return }
-        guard preparing, !didStart, item.status == .readyToPlay else { return }
+        guard preparing, !didStart, item.status == .readyToPlay, let stream else { return }
         didStart = true
+        // 保留原有装载顺序，让读取器和画面输出先就绪；不额外提前探测远端音轨。
+        loadingAudio = Task { @MainActor [weak self] in
+            let mix = await PlaybackAudio.mix(for: stream.asset)
+            guard !Task.isCancelled, let self, self.player.currentItem === item else { return }
+            self.loadingAudio = nil
+            if let mix { item.audioMix = mix }
+            self.startPrepared(item)
+        }
+    }
+
+    private func startPrepared(_ item: AVPlayerItem) {
         if resumePosition.seconds > 0 {
             player.seek(to: resumePosition) { [weak self] _ in
                 DispatchQueue.main.async { self?.begin(item) }
@@ -235,8 +239,7 @@ final class VideoPlayback {
             // 只在读取停滞时提前报超时；即使数据在流动，最长也不无限等待。
             for interval in 1...3 {
                 do { try await Task.sleep(nanoseconds: delay) } catch { return }
-                guard !Task.isCancelled, let self, let item,
-                      self.player.currentItem === item || (self.preparing && self.loadingAudio != nil),
+                guard !Task.isCancelled, let self, let item, self.player.currentItem === item,
                       self.preparing || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
                 let progress = self.stream?.deliveredBytes
                 if progress == previous || interval == 3 {
