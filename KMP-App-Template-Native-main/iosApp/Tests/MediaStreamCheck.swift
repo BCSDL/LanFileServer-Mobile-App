@@ -399,7 +399,7 @@ struct MediaStreamCheck {
               ProcessInfo.processInfo.systemUptime - splitStart < 4 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        let elapsed = ProcessInfo.processInfo.systemUptime - splitStart
+        let splitElapsed = ProcessInfo.processInfo.systemUptime - splitStart
         let delta = tracksPlayer.currentTime().seconds - startSplit
         split.stop()
         let (payload, _) = try await check.data(from: URL(string: "https://127.0.0.1:19847/split-stats")!)
@@ -408,7 +408,7 @@ struct MediaStreamCheck {
             throw MediaFailure("Invalid split range statistics")
         }
         let repeated = stats[1] - stats[2]
-        log("SPLIT TRACKS 2X: \(stats[0]) requests, \(stats[1]) bytes, repeated \(repeated), advanced \(delta)s in \(elapsed)s")
+        log("SPLIT TRACKS 2X: \(stats[0]) requests, \(stats[1]) bytes, repeated \(repeated), advanced \(delta)s in \(splitElapsed)s")
         guard stats[0] <= 32, stats[1] <= 160 * 1024 * 1024, repeated < stats[1] / 4 else {
             throw MediaFailure("Split tracks triggered repeated range downloads")
         }
